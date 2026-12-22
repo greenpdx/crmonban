@@ -26,8 +26,12 @@ pub enum EbpfMethod {
 
     /// Direct BPF map file manipulation
     MapFile {
-        /// Path to the pinned BPF map
+        /// Path to the pinned IPv4 BPF map (4 byte key)
         path: PathBuf,
+        /// Path to the pinned IPv6 BPF map (16 byte key). A BPF hash map has
+        /// one key size, so v6 bans need their own map.
+        #[serde(default = "default_path6")]
+        path6: PathBuf,
     },
 
     /// Disabled (default)
@@ -55,12 +59,27 @@ pub struct EbpfConfig {
     pub max_entries: u32,
 }
 
+fn default_path6() -> PathBuf {
+    PathBuf::from("/sys/fs/bpf/crmonban_blacklist6")
+}
+
 fn default_sync_interval() -> u64 {
     60
 }
 
 fn default_max_entries() -> u32 {
     10000
+}
+
+/// Map key for bpftool: the address in network byte order, as hex bytes.
+/// Pass it after the `hex` keyword. Without it bpftool reads each byte as a C
+/// number, so "0a" or "c0" fail to parse and the ban never reaches the map.
+fn map_key_hex(ip: IpAddr) -> Vec<String> {
+    let bytes: Vec<u8> = match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// eBPF blacklist manager
@@ -96,7 +115,9 @@ impl EbpfManager {
         match &self.config.method {
             #[cfg(feature = "crrouter")]
             EbpfMethod::Dbus => self.dbus_add(ip).await?,
-            EbpfMethod::MapFile { path } => self.map_add(path, ip).await?,
+            EbpfMethod::MapFile { path, path6 } => {
+                self.map_add(if ip.is_ipv4() { path } else { path6 }, ip).await?
+            }
             EbpfMethod::Disabled => {}
         }
 
@@ -116,7 +137,9 @@ impl EbpfManager {
         match &self.config.method {
             #[cfg(feature = "crrouter")]
             EbpfMethod::Dbus => self.dbus_remove(*ip).await?,
-            EbpfMethod::MapFile { path } => self.map_remove(path, *ip).await?,
+            EbpfMethod::MapFile { path, path6 } => {
+                self.map_remove(if ip.is_ipv4() { path } else { path6 }, *ip).await?
+            }
             EbpfMethod::Disabled => {}
         }
 
@@ -271,14 +294,7 @@ impl EbpfManager {
         // For now, use bpftool if available
         use tokio::process::Command;
 
-        let key = match ip {
-            IpAddr::V4(v4) => format!("{:02x} {:02x} {:02x} {:02x}",
-                v4.octets()[0], v4.octets()[1], v4.octets()[2], v4.octets()[3]),
-            IpAddr::V6(v6) => {
-                let octets = v6.octets();
-                octets.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ")
-            }
-        };
+        let key = map_key_hex(ip);
 
         let output = Command::new("bpftool")
             .args([
@@ -287,8 +303,12 @@ impl EbpfManager {
                 "pinned",
                 path.to_str().unwrap_or(""),
                 "key",
-                &key,
+                "hex",
+            ])
+            .args(&key)
+            .args([
                 "value",
+                "hex",
                 "01", // 1 = blocked
             ])
             .output()
@@ -305,14 +325,7 @@ impl EbpfManager {
     async fn map_remove(&self, path: &PathBuf, ip: IpAddr) -> anyhow::Result<()> {
         use tokio::process::Command;
 
-        let key = match ip {
-            IpAddr::V4(v4) => format!("{:02x} {:02x} {:02x} {:02x}",
-                v4.octets()[0], v4.octets()[1], v4.octets()[2], v4.octets()[3]),
-            IpAddr::V6(v6) => {
-                let octets = v6.octets();
-                octets.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" ")
-            }
-        };
+        let key = map_key_hex(ip);
 
         let output = Command::new("bpftool")
             .args([
@@ -321,8 +334,9 @@ impl EbpfManager {
                 "pinned",
                 path.to_str().unwrap_or(""),
                 "key",
-                &key,
+                "hex",
             ])
+            .args(&key)
             .output()
             .await?;
 
@@ -353,7 +367,9 @@ impl EbpfManager {
         let method = match &self.config.method {
             #[cfg(feature = "crrouter")]
             EbpfMethod::Dbus => "dbus".to_string(),
-            EbpfMethod::MapFile { path } => format!("map:{}", path.display()),
+            EbpfMethod::MapFile { path, path6 } => {
+                format!("map:{},{}", path.display(), path6.display())
+            }
             EbpfMethod::Disabled => "disabled".to_string(),
         };
 
@@ -405,5 +421,29 @@ mod tests {
 
         let list = manager.get_blacklist().await;
         assert!(list.contains(&ip));
+    }
+
+    #[test]
+    fn map_key_is_one_hex_byte_per_argument() {
+        let v4: IpAddr = "10.66.192.2".parse().unwrap();
+        assert_eq!(map_key_hex(v4), vec!["0a", "42", "c0", "02"]);
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let k = map_key_hex(v6);
+        assert_eq!(k.len(), 16);
+        assert_eq!(&k[..4], &["20", "01", "0d", "b8"]);
+        assert_eq!(k[15], "01");
+    }
+
+    #[test]
+    fn mapfile_config_without_path6_gets_the_default() {
+        let m: EbpfMethod =
+            toml::from_str("[mapfile]\npath = \"/sys/fs/bpf/crmonban_blacklist\"\n").unwrap();
+        match m {
+            EbpfMethod::MapFile { path, path6 } => {
+                assert_eq!(path, PathBuf::from("/sys/fs/bpf/crmonban_blacklist"));
+                assert_eq!(path6, PathBuf::from("/sys/fs/bpf/crmonban_blacklist6"));
+            }
+            _ => panic!("expected MapFile"),
+        }
     }
 }
