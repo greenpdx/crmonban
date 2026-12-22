@@ -1,0 +1,19 @@
+[Unit]
+Description=CR Monban eBPF guard and XDP pre-filter
+Before=crmonban.service
+After=network-pre.target
+
+[Service]
+Slice=crmonban.slice
+ExecStart=/usr/local/bin/crmonban-bpf --obj-dir /usr/local/lib/crmonban-bpf \
+    --iface enp1s0 --allow 192.168.10.0/24 \
+    --trust-cgroup crmonban.slice --trust-init \
+    --protect-path /etc/crmonban --protect-path /usr/local/bin/crmonban \
+    --protect-path /usr/local/bin/crmonban-bpf --protect-path /usr/local/lib/crmonban-bpf \
+    --report-exec
+# Once the lab tests pass, add --xdp-enforce --enforce-tamper --lock-bpf
+StandardOutput=append:/var/log/crmonban/ebpf_events.json
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

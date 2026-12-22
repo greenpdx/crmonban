@@ -1,0 +1,5 @@
+# Slice for CR Monban and its eBPF loader. The loader trusts this slice, so
+# Monban stays trusted and protected across restarts without passing pids.
+[Unit]
+Description=CR Monban IPS slice
+Before=slices.target

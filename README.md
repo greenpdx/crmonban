@@ -272,14 +272,17 @@ headers = [["Authorization", "Bearer token"]]
 ```toml
 [ebpf]
 enabled = true
-method = "mapfile"        # mapfile, disabled (dbus requires crrouter feature)
 sync_interval_secs = 60   # Sync with nftables
 max_entries = 10000
 
-# For mapfile method:
-[ebpf.method]
-path = "/sys/fs/bpf/crmonban_blacklist"
+# Method is mapfile, disabled, or dbus (needs the crrouter feature)
+[ebpf.method.mapfile]
+path = "/sys/fs/bpf/crmonban_blacklist"    # IPv4 bans, 4 byte key
+path6 = "/sys/fs/bpf/crmonban_blacklist6"  # IPv6 bans, 16 byte key
 ```
+
+The XDP pre-filter, LSM guard and loader that create these maps are in
+[`ebpf/`](ebpf/README.md).
 
 ### Shared Whitelist
 
