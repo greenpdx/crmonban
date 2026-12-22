@@ -32,6 +32,9 @@ pub struct Detector {
     brute_tracker: super::bruteforce::BruteForceTracker,
     /// Long-term per-source behavioral profiling (Phase C); None when disabled.
     long_term_tracker: Option<super::longterm::LongTermTracker>,
+    /// Threshold Random Walk over first contact outcomes. Catches scans of any
+    /// speed, including ones far too slow to show up in a window.
+    trw: super::trw::TrwTracker,
     /// Auth ports, shared for the per-packet long-term auth-SYN signal.
     auth_ports: std::sync::Arc<std::collections::HashSet<u16>>,
     output: OutputHandler,
@@ -62,6 +65,28 @@ impl Detector {
         if self.config.scan_detection {
             if let Some(event) = detect_invalid_flags(&analysis.packet) {
                 analysis.add_event(event);
+            }
+        }
+
+        // Threshold Random Walk. Reads each first contact's outcome from the
+        // client's own next packet (ACK or RST means the port answered), so it
+        // works on the INPUT path where the host's replies are never seen.
+        if self.config.scan_detection {
+            let pkt = &analysis.packet;
+            if let Some(tcp) = pkt.tcp() {
+                let hits = self.trw.observe(
+                    pkt.src_ip(),
+                    pkt.dst_ip(),
+                    pkt.src_port(),
+                    pkt.dst_port(),
+                    tcp.flags.syn,
+                    tcp.flags.ack,
+                    tcp.flags.rst,
+                    pkt.timestamp_ns(),
+                );
+                for hit in hits {
+                    analysis.add_event(trw_event(&hit));
+                }
             }
         }
 
@@ -155,6 +180,10 @@ impl Detector {
         for window in windows {
             self.analyze_window(window).await?;
         }
+        // A scan that stops sending still has attempts waiting to time out.
+        for hit in self.trw.expire(current_time_ns) {
+            self.output.emit(trw_event(&hit)).await;
+        }
         Ok(())
     }
 
@@ -178,6 +207,9 @@ impl Detector {
         let mut out = Vec::new();
         for window in windows {
             out.extend(self.analyze_window_collect(window).await);
+        }
+        if self.config.scan_detection {
+            out.extend(self.trw.expire(now_ns).iter().map(trw_event));
         }
         out
     }
@@ -640,6 +672,7 @@ impl DetectorBuilder {
             aggregator,
             session_tracker: SessionTracker::new(self.max_sessions),
             brute_tracker: super::bruteforce::BruteForceTracker::with_defaults(auth_ports_set.clone()),
+            trw: super::trw::TrwTracker::with_defaults(),
             // Enabled per-config by build_with_config; the bare builder path
             // leaves long-term profiling off.
             long_term_tracker: None,
@@ -712,6 +745,7 @@ impl DetectorBuilder {
             aggregator,
             session_tracker: SessionTracker::new(self.max_sessions),
             brute_tracker: super::bruteforce::BruteForceTracker::with_defaults(auth_ports_set.clone()),
+            trw: super::trw::TrwTracker::with_defaults(),
             long_term_tracker: None,
             auth_ports: auth_ports_set,
             output: OutputHandler::default(),
@@ -1469,6 +1503,33 @@ fn extract_service_from_auth_port(vector: &FeatureVector) -> String {
 }
 
 /// Convert internal ThreatType to crmonban-types (DetectionType, DetectionSubType)
+/// Detection event for a source the Threshold Random Walk declared a scanner.
+fn trw_event(hit: &super::trw::TrwHit) -> DetectionEvent {
+    let span = hit.span_secs();
+    let subtype = if span >= 600 { ScanSubType::SlowScan } else { ScanSubType::SynScan };
+    let ports = hit
+        .failed_ports
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    DetectionEvent::new(
+        DetectionType::PortScan,
+        Severity::High,
+        hit.src,
+        hit.last_dst,
+        format!(
+            "Scan (TRW): {} failed and {} answered first contacts over {}s, \
+             {} distinct targets, failed ports {}",
+            hit.failures, hit.successes, span, hit.distinct_targets, ports
+        ),
+    )
+    .with_detector("layer2detect")
+    .with_subtype(DetectionSubType::Scan(subtype))
+    .with_action(DetectionAction::Ban)
+    .with_confidence(0.99)
+}
+
 fn threat_to_detection(threat: &ThreatType) -> (DetectionType, DetectionSubType) {
     match threat {
         ThreatType::PortScan { scan_type, .. } => {
