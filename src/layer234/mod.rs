@@ -50,6 +50,7 @@ pub mod protocols;
 pub mod session;
 pub mod store;
 pub mod tls;
+pub mod trw;
 pub mod types;
 pub mod weights;
 
