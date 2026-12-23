@@ -76,6 +76,12 @@ pub struct PortScanMonitor {
     file_position: u64,
     /// Track port accesses per IP
     ip_port_access: HashMap<IpAddr, PortAccess>,
+    /// IPs that already triggered a detection this window, with the detection
+    /// time. The remaining log lines of the same scan are usually already
+    /// buffered (and a refused ban never stops the traffic), so without this
+    /// one scan re-fills the counter and emits a duplicate ban event every
+    /// `threshold` lines.
+    recently_detected: HashMap<IpAddr, chrono::DateTime<Utc>>,
     /// Compiled regex patterns for log parsing
     patterns: PortScanPatterns,
 }
@@ -118,6 +124,7 @@ impl PortScanMonitor {
             config,
             file_position,
             ip_port_access: HashMap::new(),
+            recently_detected: HashMap::new(),
             patterns,
         })
     }
@@ -227,6 +234,16 @@ impl PortScanMonitor {
         scan_type: Option<ScanType>,
         _log_line: &str,
     ) -> Option<MonitorEvent> {
+        // One detection per source per window: a detection was already emitted
+        // for this IP, so swallow the rest of the same scan's lines until the
+        // window has passed instead of re-counting them.
+        if let Some(detected_at) = self.recently_detected.get(&ip) {
+            if (Utc::now() - *detected_at).num_seconds() < self.config.window_secs as i64 {
+                return None;
+            }
+            self.recently_detected.remove(&ip);
+        }
+
         let access = self.ip_port_access.entry(ip).or_insert_with(PortAccess::new);
         access.add_port(port);
 
@@ -252,8 +269,9 @@ impl PortScanMonitor {
                 ip, port_count, self.config.window_secs, scan_type_str
             );
 
-            // Clear the counter for this IP (they'll be banned)
+            // Clear the counter and start the suppression window for this IP
             self.ip_port_access.remove(&ip);
+            self.recently_detected.insert(ip, Utc::now());
 
             // Return ban event
             return Some(MonitorEvent::Ban {
@@ -273,6 +291,9 @@ impl PortScanMonitor {
     /// Clean up old entries from all IPs
     fn cleanup_old_entries(&mut self) {
         let window_secs = self.config.window_secs;
+
+        let cutoff = Utc::now() - chrono::Duration::seconds(window_secs as i64);
+        self.recently_detected.retain(|_, detected_at| *detected_at > cutoff);
 
         self.ip_port_access.retain(|ip, access| {
             access.cleanup_old(window_secs);
@@ -409,6 +430,30 @@ mod tests {
         assert!(!monitor.should_monitor_port(22));
         assert!(!monitor.should_monitor_port(80));
         assert!(monitor.should_monitor_port(8080));
+    }
+
+    #[test]
+    fn test_single_detection_per_window() {
+        let mut config = PortScanConfig::default();
+        config.threshold = 10;
+        config.window_secs = 60;
+        config.excluded_ports = vec![];
+        config.monitored_ports = vec![];
+        config.log_path = "/nonexistent".to_string();
+
+        let mut monitor = PortScanMonitor::new(config).unwrap();
+        let ip: IpAddr = "198.18.66.10".parse().unwrap();
+
+        // One scan sweeping 100 ports: only the first threshold crossing may
+        // emit a ban event; the scan's remaining lines must be swallowed.
+        let events = (1..=100u16)
+            .filter(|port| {
+                monitor
+                    .record_port_access(ip, *port, Some(ScanType::Syn), "")
+                    .is_some()
+            })
+            .count();
+        assert_eq!(events, 1);
     }
 
     #[test]
