@@ -745,7 +745,9 @@ impl Firewall {
         // after a ban). Best-effort: never fail the ban if the tool is missing.
         Self::flush_conntrack(ip);
 
-        info!("Banned IP: {} (timeout: {:?}s)", ip, timeout_secs);
+        // Crmonban::ban logs the user-facing "Banned IP" line; a second INFO
+        // here printed every ban twice.
+        debug!("firewall: added {} to blocked set (timeout: {:?}s)", ip, timeout_secs);
         Ok(())
     }
 
@@ -794,7 +796,8 @@ impl Firewall {
         let ruleset = batch.to_nftables();
         apply_ruleset(&ruleset).with_context(|| format!("Failed to unban IP: {}", ip))?;
 
-        info!("Unbanned IP: {}", ip);
+        // Crmonban::unban logs the user-facing "Unbanned IP" line.
+        debug!("firewall: removed {} from blocked set", ip);
         Ok(())
     }
 
