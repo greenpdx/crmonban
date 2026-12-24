@@ -69,12 +69,29 @@ impl From<&str> for ThreatSeverity {
     }
 }
 
+/// What kind of payload a rule is meaningful for. Matching every rule against
+/// every payload bans legitimate binary transfers: compressed bodies contain
+/// `$( ... )` and two-byte cipher-ID sequences by chance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleClass {
+    /// Text-protocol patterns (SQLi, XSS, command injection, path traversal,
+    /// HTTP anomalies): matched only against mostly-printable payloads.
+    Text,
+    /// Patterns meaningful in raw bytes (shellcode, user custom patterns):
+    /// matched against every payload.
+    Binary,
+    /// TLS cipher-suite patterns: matched only against the cipher-suite list
+    /// of a parsed TLS ClientHello, never against arbitrary payload bytes.
+    Tls,
+}
+
 /// Compiled detection rule
 struct CompiledRule {
     name: String,
     pattern: Regex,
     severity: ThreatSeverity,
     description: String,
+    class: RuleClass,
 }
 
 /// Rule categories loaded from external file
@@ -101,7 +118,14 @@ pub struct DpiEngine {
     config: DpiConfig,
     rules: Vec<CompiledRule>,
     conn_tracker: HashMap<ConnKey, ConnState>,
+    /// IPs a threat was already reported for, with the time of that report:
+    /// every packet of a flow re-matches, so without this one flow produces
+    /// a ban event (and intel gather) per packet.
+    recently_reported: HashMap<IpAddr, std::time::Instant>,
 }
+
+/// Seconds a detected IP is suppressed from repeated threat reports.
+const REPORT_SUPPRESS_SECS: u64 = 60;
 
 impl DpiEngine {
     /// Create a new DPI engine
@@ -113,37 +137,53 @@ impl DpiEngine {
 
         // SQL Injection patterns
         if config.detect_sqli {
-            rules.extend(Self::compile_dpi_patterns(&rules_file.sqli)?);
+            rules.extend(Self::compile_dpi_patterns(&rules_file.sqli, RuleClass::Text)?);
         }
 
         // XSS patterns
         if config.detect_xss {
-            rules.extend(Self::compile_dpi_patterns(&rules_file.xss)?);
+            rules.extend(Self::compile_dpi_patterns(&rules_file.xss, RuleClass::Text)?);
         }
 
         // Command injection patterns
         if config.detect_cmdi {
-            rules.extend(Self::compile_dpi_patterns(&rules_file.cmdi)?);
+            rules.extend(Self::compile_dpi_patterns(&rules_file.cmdi, RuleClass::Text)?);
         }
 
         // Path traversal patterns
         if config.detect_path_traversal {
-            rules.extend(Self::compile_dpi_patterns(&rules_file.path_traversal)?);
+            rules.extend(Self::compile_dpi_patterns(
+                &rules_file.path_traversal,
+                RuleClass::Text,
+            )?);
         }
 
         // Shellcode patterns
         if config.detect_shellcode {
-            rules.extend(Self::compile_dpi_patterns(&rules_file.shellcode)?);
+            rules.extend(Self::compile_dpi_patterns(
+                &rules_file.shellcode,
+                RuleClass::Binary,
+            )?);
         }
 
-        // Protocol anomaly patterns
+        // Protocol anomaly patterns (HTTP text anomalies + TLS cipher checks)
         if config.detect_protocol_anomaly {
-            rules.extend(Self::compile_dpi_patterns(&rules_file.protocol_anomaly)?);
-            rules.extend(Self::compile_dpi_patterns(&rules_file.tls_anomaly)?);
+            rules.extend(Self::compile_dpi_patterns(
+                &rules_file.protocol_anomaly,
+                RuleClass::Text,
+            )?);
+            rules.extend(Self::compile_dpi_patterns(
+                &rules_file.tls_anomaly,
+                RuleClass::Tls,
+            )?);
         }
 
-        // Custom patterns from config (additional patterns on top of rules file)
-        rules.extend(Self::compile_dpi_patterns(&config.custom_patterns)?);
+        // Custom patterns from config (additional patterns on top of rules file).
+        // User-defined, so they run on every payload.
+        rules.extend(Self::compile_dpi_patterns(
+            &config.custom_patterns,
+            RuleClass::Binary,
+        )?);
 
         info!("DPI engine initialized with {} rules", rules.len());
 
@@ -151,6 +191,7 @@ impl DpiEngine {
             config,
             rules,
             conn_tracker: HashMap::new(),
+            recently_reported: HashMap::new(),
         })
     }
 
@@ -175,7 +216,7 @@ impl DpiEngine {
     }
 
     /// Compile DpiPattern slice into CompiledRules
-    fn compile_dpi_patterns(patterns: &[DpiPattern]) -> Result<Vec<CompiledRule>> {
+    fn compile_dpi_patterns(patterns: &[DpiPattern], class: RuleClass) -> Result<Vec<CompiledRule>> {
         patterns
             .iter()
             .filter_map(|p| {
@@ -185,6 +226,7 @@ impl DpiEngine {
                         pattern: regex,
                         severity: ThreatSeverity::from(p.severity.as_str()),
                         description: p.description.clone(),
+                        class,
                     })),
                     Err(e) => {
                         warn!("Failed to compile DPI pattern '{}': {}", p.name, e);
@@ -208,6 +250,54 @@ impl DpiEngine {
         }
     }
 
+    /// A payload counts as text when at least 90% of its first 512 bytes are
+    /// printable ASCII or common whitespace. Compressed or encrypted bodies
+    /// fail this, which keeps text-protocol regexes off byte soup where
+    /// sequences like `$( ... )` occur by chance.
+    fn is_mostly_printable(data: &[u8]) -> bool {
+        let sample = &data[..data.len().min(512)];
+        if sample.is_empty() {
+            return false;
+        }
+        let printable = sample
+            .iter()
+            .filter(|&&b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e))
+            .count();
+        printable * 100 >= sample.len() * 90
+    }
+
+    /// Return the cipher-suite bytes of a TLS ClientHello, or None when the
+    /// payload is not one. Cipher-suite IDs are two-byte values: matched
+    /// anywhere in a payload they hit nearly all binary data (0x0000 alone),
+    /// so they are only meaningful inside the offered-cipher list itself.
+    fn tls_client_hello_ciphers(payload: &[u8]) -> Option<&[u8]> {
+        // TLS record header: handshake(0x16), version 3.0..3.4
+        if payload.len() < 5 || payload[0] != 0x16 || payload[1] != 0x03 || payload[2] > 0x04 {
+            return None;
+        }
+        let hs = &payload[5..];
+        // Handshake header: ClientHello(0x01) + 3-byte length
+        if hs.len() < 4 || hs[0] != 0x01 {
+            return None;
+        }
+        // Body: version(2) random(32) session_id(1+n) cipher_suites(2+m)
+        let body = &hs[4..];
+        if body.len() < 35 {
+            return None;
+        }
+        let sid_len = body[34] as usize;
+        let cs_off = 35 + sid_len;
+        if body.len() < cs_off + 2 {
+            return None;
+        }
+        let cs_len = u16::from_be_bytes([body[cs_off], body[cs_off + 1]]) as usize;
+        let start = cs_off + 2;
+        if cs_len == 0 || body.len() < start + cs_len {
+            return None;
+        }
+        Some(&body[start..start + cs_len])
+    }
+
     /// Inspect a packet payload for threats
     pub fn inspect_payload(&self, payload: &[u8]) -> Vec<ThreatMatch> {
         let mut matches = Vec::new();
@@ -219,11 +309,28 @@ impl DpiEngine {
             payload
         };
 
+        let text_like = Self::is_mostly_printable(inspect_data);
+        let cipher_str = Self::tls_client_hello_ciphers(inspect_data)
+            .map(String::from_utf8_lossy);
+
         // Convert to string for regex matching (lossy for binary data)
         let payload_str = String::from_utf8_lossy(inspect_data);
 
         for rule in &self.rules {
-            if let Some(m) = rule.pattern.find(&payload_str) {
+            let haystack: &str = match rule.class {
+                RuleClass::Text => {
+                    if !text_like {
+                        continue;
+                    }
+                    &payload_str
+                }
+                RuleClass::Binary => &payload_str,
+                RuleClass::Tls => match &cipher_str {
+                    Some(s) => s,
+                    None => continue,
+                },
+            };
+            if let Some(m) = rule.pattern.find(haystack) {
                 matches.push(ThreatMatch {
                     rule_name: rule.name.clone(),
                     severity: rule.severity,
@@ -278,8 +385,16 @@ impl DpiEngine {
             None => return (Verdict::Accept, None),
         };
 
-        // Check if we should inspect this port
-        if !self.should_inspect_port(dst_port) {
+        // Check if we should inspect this flow. A response packet carries the
+        // service port as its SOURCE port, so both ports must be considered:
+        // checking only dst_port makes excluded_ports/inspected_ports silently
+        // inapplicable to the return direction.
+        let excluded = self.config.excluded_ports.contains(&src_port)
+            || self.config.excluded_ports.contains(&dst_port);
+        let inspected = self.config.inspected_ports.is_empty()
+            || self.config.inspected_ports.contains(&src_port)
+            || self.config.inspected_ports.contains(&dst_port);
+        if excluded || !inspected {
             return (Verdict::Accept, None);
         }
 
@@ -353,6 +468,19 @@ impl DpiEngine {
                 _ => Verdict::Accept, // "log" - accept but return threats
             };
 
+            // Suppress repeated reports for the same IP: every packet of a
+            // flow re-matches, and one flow must produce one ban event, not
+            // one per packet. The packet itself is still dropped.
+            let now = std::time::Instant::now();
+            let suppressed = self
+                .recently_reported
+                .get(&src_ip)
+                .is_some_and(|t| now.duration_since(*t).as_secs() < REPORT_SUPPRESS_SECS);
+            if suppressed {
+                return (verdict, None);
+            }
+            self.recently_reported.insert(src_ip, now);
+
             info!(
                 "DPI threat detected from {}: {:?}",
                 src_ip,
@@ -368,6 +496,8 @@ impl DpiEngine {
         let now = std::time::Instant::now();
         self.conn_tracker
             .retain(|_, state| now.duration_since(state.created_at).as_secs() < 300);
+        self.recently_reported
+            .retain(|_, t| now.duration_since(*t).as_secs() < REPORT_SUPPRESS_SECS);
     }
 }
 
@@ -598,6 +728,111 @@ mod tests {
         let clean = "GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n";
         let matches = engine.inspect_payload(clean.as_bytes());
         assert!(matches.is_empty(), "Should not detect threats in clean request");
+    }
+
+    #[test]
+    fn test_binary_payload_no_false_positive() {
+        // Regression: compressed/binary HTTP bodies (e.g. apt downloading .deb
+        // packages) contain "$( ... )" and two-byte cipher-ID sequences by
+        // chance; these banned the Debian CDN mid-transfer.
+        let config = DpiConfig {
+            enabled: true,
+            detect_sqli: true,
+            detect_xss: true,
+            detect_cmdi: true,
+            detect_path_traversal: true,
+            detect_shellcode: false,
+            detect_protocol_anomaly: true,
+            ..Default::default()
+        };
+        let engine = DpiEngine::new(config).unwrap();
+
+        let mut payload: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        payload.extend_from_slice(b"$(J8!)");
+        payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x18, 0xc0, 0x11]);
+
+        let matches = engine.inspect_payload(&payload);
+        assert!(
+            matches.is_empty(),
+            "binary payload must not match text/TLS rules: {:?}",
+            matches.iter().map(|m| &m.rule_name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_tls_rules_only_in_client_hello() {
+        let config = DpiConfig {
+            enabled: true,
+            detect_sqli: false,
+            detect_xss: false,
+            detect_cmdi: false,
+            detect_path_traversal: false,
+            detect_shellcode: false,
+            detect_protocol_anomaly: true,
+            ..Default::default()
+        };
+        let engine = DpiEngine::new(config).unwrap();
+
+        // Plain HTTP with stray NUL bytes is not TLS: cipher rules must not run
+        let mut http = b"POST /upload HTTP/1.1\r\nHost: x\r\n\r\n".to_vec();
+        http.extend_from_slice(&[0x00, 0x00]);
+        http.extend_from_slice(&[b'A'; 200]);
+        let matches = engine.inspect_payload(&http);
+        assert!(
+            matches.iter().all(|m| !m.rule_name.starts_with("tls_")),
+            "TLS rules fired on non-TLS payload: {:?}",
+            matches.iter().map(|m| &m.rule_name).collect::<Vec<_>>()
+        );
+
+        // A ClientHello offering the NULL cipher (0x0000) must still be caught
+        let mut body = vec![0x03, 0x03]; // client_version
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0); // session_id length
+        body.extend_from_slice(&[0x00, 0x04]); // cipher_suites length
+        body.extend_from_slice(&[0x00, 0x00, 0x00, 0x2f]); // NULL + AES128-SHA
+        body.push(1); // compression methods length
+        body.push(0); // null compression
+        let mut hs = vec![0x01, 0x00, 0x00, body.len() as u8];
+        hs.extend_from_slice(&body);
+        let mut rec = vec![0x16, 0x03, 0x01, 0x00, hs.len() as u8];
+        rec.extend_from_slice(&hs);
+
+        let matches = engine.inspect_payload(&rec);
+        assert!(
+            matches.iter().any(|m| m.rule_name == "tls_null_cipher"),
+            "NULL cipher in ClientHello should be detected: {:?}",
+            matches.iter().map(|m| &m.rule_name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_one_report_per_flow() {
+        // Regression: every packet of a bad flow re-matched and emitted its
+        // own ban event (5-11 duplicate bans per IP in the lab).
+        let config = DpiConfig {
+            enabled: true,
+            detect_cmdi: true,
+            action: "ban".to_string(),
+            packets_per_conn: 10,
+            inspected_ports: vec![],
+            excluded_ports: vec![],
+            ..Default::default()
+        };
+        let mut engine = DpiEngine::new(config).unwrap();
+
+        let payload = b"GET /?q=$(cat /etc/passwd) HTTP/1.1\r\nHost: x\r\n\r\n";
+        let builder = etherparse::PacketBuilder::ipv4([198, 18, 66, 10], [198, 18, 77, 10], 64)
+            .tcp(43210, 80, 1, 64240);
+        let mut pkt = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut pkt, payload).unwrap();
+
+        let (v1, t1) = engine.process_packet(&pkt);
+        assert!(matches!(v1, Verdict::Drop), "threat packet must be dropped");
+        assert!(t1.is_some(), "first packet must report the threat");
+
+        let (v2, t2) = engine.process_packet(&pkt);
+        assert!(matches!(v2, Verdict::Drop), "repeat packet must still be dropped");
+        assert!(t2.is_none(), "same flow must not report a second time");
     }
 
     #[test]
