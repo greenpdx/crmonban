@@ -10,7 +10,7 @@ use crmonban::config::{Config, PortAction, PortRule};
 use crmonban::dbus::DbusClient;
 use crmonban::intel::format_intel;
 use crmonban::models::BanSource;
-use crmonban::{Crmonban, Daemon};
+use crmonban::{BanOutcome, Crmonban, Daemon};
 
 #[derive(Parser)]
 #[command(name = "crmonban")]
@@ -619,9 +619,36 @@ async fn cmd_event(
     // The per-source counting policy ("N events in M seconds -> ban") is the
     // daemon-side follow-up; see docs/PLAN-CLOUDFLARE-ENFORCEMENT and the
     // threshold engine.
-    crmonban.ban(ip, reason.clone(), BanSource::Monitor("caddy".into()), duration_opt)?;
-    println!("{} {} ({})", "event -> ban:".green().bold(), ip, reason);
+    let outcome = crmonban.ban(ip, reason.clone(), BanSource::Monitor("caddy".into()), duration_opt)?;
+    match outcome {
+        BanOutcome::Banned => {
+            println!("{} {} ({})", "event -> ban:".green().bold(), ip, reason)
+        }
+        _ => print_ban_refusal(outcome, ip),
+    }
     Ok(())
+}
+
+/// Tell the user why their ban request did not ban
+fn print_ban_refusal(outcome: BanOutcome, ip: IpAddr) {
+    match outcome {
+        BanOutcome::Banned => {}
+        BanOutcome::RefusedInternal => println!(
+            "{} {} is an internal/reserved address (infrastructure guard) — not banned",
+            "Refused:".red().bold(),
+            ip
+        ),
+        BanOutcome::Whitelisted => println!(
+            "{} {} is whitelisted — not banned",
+            "Refused:".yellow().bold(),
+            ip
+        ),
+        BanOutcome::ObserveOnly => println!(
+            "{} observe-only mode (general.enforce = false): {} recorded as would_ban — not banned",
+            "Note:".yellow().bold(),
+            ip
+        ),
+    }
 }
 
 async fn cmd_ban(config: Config, ip: IpAddr, duration: i64, reason: String) -> Result<()> {
@@ -633,18 +660,19 @@ async fn cmd_ban(config: Config, ip: IpAddr, duration: i64, reason: String) -> R
         Some(duration)
     };
 
-    crmonban.ban(ip, reason.clone(), BanSource::Manual, duration_opt)?;
-
-    println!(
-        "{} {} ({})",
-        "Banned:".green().bold(),
-        ip,
-        if duration == 0 {
-            "permanent".to_string()
-        } else {
-            format!("{}s", duration)
-        }
-    );
+    match crmonban.ban(ip, reason.clone(), BanSource::Manual, duration_opt)? {
+        BanOutcome::Banned => println!(
+            "{} {} ({})",
+            "Banned:".green().bold(),
+            ip,
+            if duration == 0 {
+                "permanent".to_string()
+            } else {
+                format!("{}s", duration)
+            }
+        ),
+        outcome => print_ban_refusal(outcome, ip),
+    }
 
     Ok(())
 }

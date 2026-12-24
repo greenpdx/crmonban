@@ -154,6 +154,20 @@ fn check_rules_freshness(rules_dir: &str) {
     }
 }
 
+/// What a ban request actually did. `Crmonban::ban` refuses some requests
+/// without an error; only `Banned` means the IP is now blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BanOutcome {
+    /// Added to the database and pushed to the firewall
+    Banned,
+    /// Refused: internal/reserved address (infrastructure guard)
+    RefusedInternal,
+    /// Refused: the IP is whitelisted
+    Whitelisted,
+    /// Recorded as would_ban only (general.enforce = false)
+    ObserveOnly,
+}
+
 /// Core crmonban instance
 pub struct Crmonban {
     config: Config,
@@ -336,14 +350,16 @@ impl Crmonban {
         self.firewall.sync_from_db(&ban_data)
     }
 
-    /// Ban an IP address
+    /// Ban an IP address. Ok does not mean banned: the guard, the whitelist
+    /// and observe-only mode all refuse without an error, and the outcome says
+    /// which — callers that report "banned" to a user must check it.
     pub fn ban(
         &self,
         ip: IpAddr,
         reason: String,
         source: BanSource,
         duration_secs: Option<i64>,
-    ) -> Result<()> {
+    ) -> Result<BanOutcome> {
         // Single infrastructure guard for EVERY ban producer (journald, DPI,
         // TLS proxy, port scanner, IPC, D-Bus). Refuse to ban our own
         // infrastructure / reserved ranges (RFC1918, loopback, link-local,
@@ -355,13 +371,13 @@ impl Crmonban {
                 "Refusing to ban internal/reserved IP {} (infrastructure guard)",
                 ip
             );
-            return Ok(());
+            return Ok(BanOutcome::RefusedInternal);
         }
 
         // Check whitelist
         if self.db.is_whitelisted(&ip)? {
             warn!("IP {} is whitelisted, not banning", ip);
-            return Ok(());
+            return Ok(BanOutcome::Whitelisted);
         }
 
         let source_str = format!("{:?}", source);
@@ -378,7 +394,7 @@ impl Crmonban {
                 &format!("WOULD_BAN (observe-only): {}", reason),
             )?;
             info!("WOULD_BAN (observe-only) {} (reason: {})", ip, reason);
-            return Ok(());
+            return Ok(BanOutcome::ObserveOnly);
         }
 
         // Add to database
@@ -394,7 +410,7 @@ impl Crmonban {
 
         self.log_event_json("ban", &ip, &reason, &source_str, duration_secs);
         info!("Banned IP: {} (reason: {})", ip, reason);
-        Ok(())
+        Ok(BanOutcome::Banned)
     }
 
     /// Append one JSON line to the configured events log (the observe/eval
@@ -1530,7 +1546,7 @@ async fn handle_action(
             duration_secs,
         } => {
             let guard = crmonban.read().await;
-            guard.ban(ip, reason, BanSource::Manual, duration_secs)
+            guard.ban(ip, reason, BanSource::Manual, duration_secs).map(|_| ())
         }
         ActionType::Unban { ip } => {
             let guard = crmonban.read().await;

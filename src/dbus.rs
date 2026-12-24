@@ -88,7 +88,8 @@ impl CrmonbanDbusInterface {
     }
 
     /// Ban an IP address
-    /// Returns true on success, false on failure
+    /// Returns true only when the IP is now blocked; false on failure and when
+    /// the request was refused (infrastructure guard, whitelist, observe-only)
     async fn ban(&self, ip: String, duration_secs: u32, reason: String) -> bool {
         let parsed_ip: IpAddr = match ip.parse() {
             Ok(ip) => ip,
@@ -102,9 +103,10 @@ impl CrmonbanDbusInterface {
             None
         };
 
-        crmonban
-            .ban(parsed_ip, reason, BanSource::Manual, duration)
-            .is_ok()
+        matches!(
+            crmonban.ban(parsed_ip, reason, BanSource::Manual, duration),
+            Ok(crate::BanOutcome::Banned)
+        )
     }
 
     /// Unban an IP address
