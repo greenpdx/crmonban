@@ -205,7 +205,7 @@ impl Default for Config {
                     },
                     PatternConfig {
                         name: "dropbear_exit_before_auth".to_string(),
-                        regex: r"exit before auth from <(?P<ip>\d+\.\d+\.\d+\.\d+)".to_string(),
+                        regex: r"[Ee]xit before auth from <(?P<ip>\d+\.\d+\.\d+\.\d+)".to_string(),
                         event_type: "failed_auth".to_string(),
                     },
                 ],

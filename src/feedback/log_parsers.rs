@@ -325,7 +325,7 @@ impl SshdLogParser {
             },
             SshdPattern {
                 name: "dropbear_exit_before_auth",
-                regex: Regex::new(r"exit before auth from <(\d+\.\d+\.\d+\.\d+)").unwrap(),
+                regex: Regex::new(r"[Ee]xit before auth from <(\d+\.\d+\.\d+\.\d+)").unwrap(),
                 event_type_fn: |_| LogEventType::ConnectionClosedPreauth,
             },
             SshdPattern {
