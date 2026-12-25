@@ -147,6 +147,28 @@ pub enum Commands {
         #[command(subcommand)]
         action: PortRuleAction,
     },
+
+    /// Manage detection rules (ET Open signatures)
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum RulesAction {
+    /// Download the latest rules archive into the rules directory
+    Update {
+        /// Rules archive URL (a tar.gz containing .rules files)
+        #[arg(
+            long,
+            default_value = "https://rules.emergingthreats.net/open/suricata-7.0.3/emerging.rules.tar.gz"
+        )]
+        url: String,
+    },
+
+    /// Show the rules directory, file count and age
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -299,7 +321,111 @@ pub async fn run_command(cli: Cli) -> Result<()> {
         Commands::Flush { yes } => cmd_flush(config, yes).await,
         Commands::GenConfig { output } => cmd_gen_config(output),
         Commands::Port { action } => cmd_port(config, action).await,
+        Commands::Rules { action } => cmd_rules(config, action).await,
     }
+}
+
+async fn cmd_rules(config: Config, action: RulesAction) -> Result<()> {
+    let rules_dir = config
+        .packet_engine
+        .rules_dir
+        .clone()
+        .unwrap_or_else(|| "/var/lib/crmonban/data/rules".to_string());
+
+    match action {
+        RulesAction::Status => cmd_rules_status(&rules_dir),
+        RulesAction::Update { url } => cmd_rules_update(&rules_dir, &url).await,
+    }
+}
+
+fn cmd_rules_status(rules_dir: &str) -> Result<()> {
+    let dir = std::path::Path::new(rules_dir);
+    println!("Rules directory: {}", rules_dir);
+    if !dir.exists() {
+        println!(
+            "{}",
+            "Directory does not exist — run: crmonban rules update".yellow()
+        );
+        return Ok(());
+    }
+
+    let mut count = 0usize;
+    let mut newest: Option<std::time::SystemTime> = None;
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if path.extension().map_or(false, |e| e == "rules") {
+            count += 1;
+            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                if newest.map_or(true, |n| mtime > n) {
+                    newest = Some(mtime);
+                }
+            }
+        }
+    }
+    println!("Rules files: {}", count);
+    match newest {
+        Some(n) => {
+            if let Ok(age) = std::time::SystemTime::now().duration_since(n) {
+                println!("Newest file: {} days old", age.as_secs() / 86400);
+            }
+        }
+        None => println!(
+            "{}",
+            "No .rules files — run: crmonban rules update".yellow()
+        ),
+    }
+    Ok(())
+}
+
+async fn cmd_rules_update(rules_dir: &str, url: &str) -> Result<()> {
+    println!("Downloading {}", url);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+    let bytes = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("Failed to download {}", url))?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    println!("Downloaded {} bytes, extracting .rules files", bytes.len());
+
+    let dir = std::path::Path::new(rules_dir);
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create {}", rules_dir))?;
+
+    let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&bytes[..]));
+    let mut archive = tar::Archive::new(gz);
+    let mut count = 0usize;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        if path.extension().map_or(false, |e| e == "rules") {
+            // Only the file name is used, so a hostile archive path cannot
+            // write outside the rules directory.
+            if let Some(name) = path.file_name() {
+                let dest = dir.join(name);
+                let mut out = std::fs::File::create(&dest)
+                    .with_context(|| format!("Failed to write {}", dest.display()))?;
+                std::io::copy(&mut entry, &mut out)?;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        anyhow::bail!("archive from {} contained no .rules files", url);
+    }
+
+    println!(
+        "{}",
+        format!("Installed {} rules files into {}", count, rules_dir)
+            .green()
+            .bold()
+    );
+    println!("Restart the daemon to load them: systemctl restart crmonban");
+    Ok(())
 }
 
 async fn cmd_start(config: Config, foreground: bool) -> Result<()> {
