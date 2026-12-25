@@ -310,6 +310,24 @@ impl SshdLogParser {
                 regex: Regex::new(r"Did not receive identification string from (\d+\.\d+\.\d+\.\d+)").unwrap(),
                 event_type_fn: |_| LogEventType::BannerExchange,
             },
+            // Dropbear SSH (embedded switches/routers). Greedy ".* from" anchors
+            // to the last (genuine) IP; the username Dropbear echoes unescaped
+            // is left uncaptured so it cannot smuggle a forged source address.
+            SshdPattern {
+                name: "dropbear_bad_password",
+                regex: Regex::new(r"Bad (?:PAM )?password attempt .* from (\d+\.\d+\.\d+\.\d+)").unwrap(),
+                event_type_fn: |_| LogEventType::FailedPassword { user: String::new() },
+            },
+            SshdPattern {
+                name: "dropbear_nonexistent_user",
+                regex: Regex::new(r"Login attempt for nonexistent user from (\d+\.\d+\.\d+\.\d+)").unwrap(),
+                event_type_fn: |_| LogEventType::InvalidUser { user: String::new() },
+            },
+            SshdPattern {
+                name: "dropbear_exit_before_auth",
+                regex: Regex::new(r"exit before auth from <(\d+\.\d+\.\d+\.\d+)").unwrap(),
+                event_type_fn: |_| LogEventType::ConnectionClosedPreauth,
+            },
             SshdPattern {
                 name: "pam_auth_failure",
                 // Lazy match + bounded IP token anchored to a word boundary and
@@ -352,7 +370,9 @@ impl SshdLogParser {
         // Most patterns have IP in capture group 2, some in group 1
         let ip_group = match pattern_name {
             "connection_closed_preauth" | "connection_reset" | "bad_protocol"
-            | "banner_exchange" | "did_not_receive_ident" => 1,
+            | "banner_exchange" | "did_not_receive_ident"
+            | "dropbear_bad_password" | "dropbear_nonexistent_user"
+            | "dropbear_exit_before_auth" => 1,
             _ => 2,
         };
 
