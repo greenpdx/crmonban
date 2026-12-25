@@ -734,6 +734,10 @@ impl Daemon {
         let port_scan_config = crmonban.config.port_scan.clone();
         let dpi_config = crmonban.config.dpi.clone();
         let ebpf_events_config = crmonban.config.ebpf_events.clone();
+        let ebpf_malware_config = crmonban.config.ebpf_malware.clone();
+        let dns_monitor_config = crmonban.config.dns_monitor.clone();
+        let port_hopping_config = crmonban.config.port_hopping.clone();
+        let malware_db = Arc::new(crmonban.db.clone());
         let display_config = crmonban.config.display.clone();
         let packet_engine_config = crmonban.config.packet_engine.clone();
         let db_path = crmonban.config.db_path().to_string_lossy().to_string();
@@ -869,6 +873,34 @@ impl Daemon {
             }))
         } else {
             info!("eBPF event ingestion is disabled");
+            None
+        };
+
+        // Spawn the host-based malware detector (Symbiote / BPFDoor BPF-syscall
+        // monitoring, port-hopping, DNS covert channels) when any of its three
+        // sub-detectors is configured on. It feeds the same event sink as every
+        // other producer, so its detections converge on the shared ban/alert
+        // store.
+        let malware_detect_handle = if ebpf_malware_config.enabled
+            || dns_monitor_config.enabled
+            || port_hopping_config.enabled
+        {
+            let event_tx_mw = event_tx.clone();
+            Some(tokio::spawn(async move {
+                if let Err(e) = malware_detect::start_malware_detect(
+                    ebpf_malware_config,
+                    dns_monitor_config,
+                    port_hopping_config,
+                    malware_db,
+                    event_tx_mw,
+                )
+                .await
+                {
+                    error!("Malware detector error: {}", e);
+                }
+            }))
+        } else {
+            info!("Host-based malware detector is disabled");
             None
         };
 
@@ -1200,6 +1232,9 @@ impl Daemon {
         }
         if let Some(handle) = ebpf_events_handle {
             // kill_on_drop on the loader child makes this also detach the eBPF programs
+            handle.abort();
+        }
+        if let Some(handle) = malware_detect_handle {
             handle.abort();
         }
         if let Some(tx) = engine_shutdown_tx {
