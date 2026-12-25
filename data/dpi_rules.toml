@@ -115,11 +115,23 @@ pattern = "\\$\\([^)]*\\)|\\$\\{[^}]*\\}|`[^`]*`"
 severity = "high"
 description = "Command injection via subshell"
 
+# Word boundaries and a tight gap matter: without them "sh" matched inside any
+# word and "-e" matched almost any text, which banned ip-api.com (crmonban's
+# own intel provider) over an ordinary JSON response.
 [[cmdi]]
 name = "cmdi_reverse_shell"
-pattern = "(?i)(nc|ncat|netcat|bash|sh|python|perl|ruby|php).*(-e|exec|system|popen)"
+pattern = "(?i)\\b(nc|ncat|netcat|bash|sh|python[23]?|perl|ruby|php)\\b.{0,40}(\\s-e\\b|\\bexec\\b|\\bsystem\\b|\\bpopen\\b)"
 severity = "critical"
 description = "Potential reverse shell attempt"
+
+# A format-string attack arrives as text in a request, so it lives with the
+# text-gated rules: as a binary-class rule the two bytes "%n" matched inside
+# compressed downloads and banned the server.
+[[cmdi]]
+name = "cmdi_format_string"
+pattern = "%[0-9]*\\$[nsx]|%[0-9]*n"
+severity = "high"
+description = "Format string attack"
 
 [[cmdi]]
 name = "cmdi_etc_passwd"
@@ -177,17 +189,15 @@ pattern = "(\\x90{10,}|%90{10,})"
 severity = "critical"
 description = "NOP sled detected"
 
+# The bare 2-byte opcodes (\xcd\x80 int80, \x0f\x05 syscall, \xff\xe4 jmp esp)
+# occur by chance in any large binary transfer (once per ~64 KB of compressed
+# data) and banned CDNs serving ordinary downloads. Only count them when they
+# follow a NOP sled, which is what an injected payload actually looks like.
 [[shellcode]]
 name = "shellcode_x86_common"
-pattern = "(\\xcd\\x80|\\x0f\\x05|\\xff\\xe4)"
+pattern = "(?s)\\x90{8,}.{0,64}(\\xcd\\x80|\\x0f\\x05|\\xff\\xe4)"
 severity = "critical"
-description = "x86 syscall/jmp esp shellcode"
-
-[[shellcode]]
-name = "shellcode_format_string"
-pattern = "%[0-9]*\\$[nsx]|%[0-9]*n"
-severity = "high"
-description = "Format string vulnerability"
+description = "NOP sled followed by x86 syscall/jmp esp"
 
 # =============================================================================
 # Protocol Anomaly Detection
