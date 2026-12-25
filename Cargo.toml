@@ -78,6 +78,8 @@ toml = "*"
 
 # HTTP client for intel gathering
 reqwest = { version = "*", features = ["json", "query"] }
+flate2 = "1"
+tar = "0.4"
 
 # Date/time
 chrono = { version = "*", features = ["serde"] }

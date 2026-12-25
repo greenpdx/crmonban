@@ -53,6 +53,9 @@ pub struct Config {
     pub dpi: DpiConfig,
 
     #[serde(default)]
+    pub ebpf_events: EbpfEventsConfig,
+
+    #[serde(default)]
     pub tls_proxy: TlsProxyConfig,
 
     #[serde(default)]
@@ -218,6 +221,7 @@ impl Default for Config {
             ebpf: EbpfConfig::default(),
             port_scan: PortScanConfig::default(),
             dpi: DpiConfig::default(),
+            ebpf_events: EbpfEventsConfig::default(),
             tls_proxy: TlsProxyConfig::default(),
             port_rules: PortRulesConfig::default(),
             ebpf_malware: EbpfMalwareConfig::default(),
@@ -1180,6 +1184,79 @@ impl Default for DpiConfig {
             custom_patterns: vec![],
             action: default_dpi_action(),
             rules_file: None,
+        }
+    }
+}
+
+/// eBPF loader event ingestion: run the crmonban-bpf loader as a child
+/// process and feed its JSON stdout events into the daemon's event pipeline
+/// (database, D-Bus, SIEM, optional bans) instead of losing them on stdout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EbpfEventsConfig {
+    /// Run the eBPF loader and ingest its events
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Path to the crmonban-bpf loader binary
+    #[serde(default = "default_ebpf_loader_path")]
+    pub loader_path: String,
+
+    /// Arguments passed to the loader (e.g. ["--iface", "eth0", "--xdp-enforce"])
+    #[serde(default)]
+    pub loader_args: Vec<String>,
+
+    /// Seconds to wait before restarting the loader after it exits
+    #[serde(default = "default_ebpf_restart_secs")]
+    pub restart_secs: u64,
+
+    /// What a source-attributed detection does: "log" records it as an attack
+    /// event, "ban" also bans the source
+    #[serde(default = "default_ebpf_events_action")]
+    pub action: String,
+
+    /// Event kinds allowed to ban when action = "ban"
+    #[serde(default = "default_ebpf_ban_events")]
+    pub ban_events: Vec<String>,
+
+    /// Ban duration in seconds
+    #[serde(default = "default_ebpf_events_ban_time")]
+    pub ban_time: i64,
+}
+
+fn default_ebpf_loader_path() -> String {
+    "/usr/local/bin/crmonban-bpf".to_string()
+}
+
+fn default_ebpf_restart_secs() -> u64 {
+    5
+}
+
+fn default_ebpf_events_action() -> String {
+    "log".to_string()
+}
+
+fn default_ebpf_ban_events() -> Vec<String> {
+    vec![
+        "syn_flood".to_string(),
+        "port_scan".to_string(),
+        "host_sweep".to_string(),
+    ]
+}
+
+fn default_ebpf_events_ban_time() -> i64 {
+    3600
+}
+
+impl Default for EbpfEventsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            loader_path: default_ebpf_loader_path(),
+            loader_args: vec![],
+            restart_secs: default_ebpf_restart_secs(),
+            action: default_ebpf_events_action(),
+            ban_events: default_ebpf_ban_events(),
+            ban_time: default_ebpf_events_ban_time(),
         }
     }
 }

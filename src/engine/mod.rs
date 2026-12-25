@@ -371,12 +371,35 @@ impl PacketEngine {
         let pipeline_state = state.clone();
         let pipeline_stats = stats.clone();
 
-        tokio::spawn(async move {
-            if let Err(e) = pipeline.run(worker_config, pipeline_stats.clone()).await {
-                error!("Pipeline error: {}", e);
-                *pipeline_state.write() = EngineState::Error;
-            }
-        });
+        // Pipeline::run blocks on crossbeam recv_timeout between awaits, so on a
+        // shared tokio worker it pins one executor thread inside a single poll —
+        // and, worse, a task its event send wakes (the daemon's event bridge) is
+        // put in that worker's non-stealable LIFO slot, where it starves forever:
+        // engine detections then never reach the daemon after startup. Run the
+        // loop on its own OS thread with a current-thread runtime instead; its
+        // sends then wake the bridge cross-thread, onto the main runtime's
+        // stealable global queue. The thread exits when the capture thread closes
+        // the packet channel (recv_timeout returns Disconnected).
+        std::thread::Builder::new()
+            .name("engine-pipeline".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        error!("Failed to build pipeline runtime: {}", e);
+                        *pipeline_state.write() = EngineState::Error;
+                        return;
+                    }
+                };
+                if let Err(e) = rt.block_on(pipeline.run(worker_config, pipeline_stats.clone())) {
+                    error!("Pipeline error: {}", e);
+                    *pipeline_state.write() = EngineState::Error;
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("failed to spawn pipeline thread: {}", e))?;
 
         // Update state to running
         *self.state.write() = EngineState::Running;

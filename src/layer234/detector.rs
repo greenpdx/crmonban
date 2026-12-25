@@ -1972,8 +1972,12 @@ fn threat_to_severity(threat: &ThreatType) -> Severity {
 /// - Ban: Persistent attacks (brute force, spoofing)
 fn threat_to_action(threat: &ThreatType) -> DetectionAction {
     match threat {
-        // Scans - informational, don't block
-        ThreatType::PortScan { .. } => DetectionAction::Alert,
+        // A PortScan threat is only emitted after the window classifier or
+        // heuristic crossed its own multi-port threshold, so it is a confirmed
+        // scan, not a single stray SYN: ban the scanner. (With Alert here the
+        // engine could never ban a scanner at all — the analyzer only blocks
+        // on Drop/Reject/Ban actions.)
+        ThreatType::PortScan { .. } => DetectionAction::Ban,
         ThreatType::PingSweep { .. } => DetectionAction::Alert,
         ThreatType::Anomaly { .. } => DetectionAction::Alert,
 

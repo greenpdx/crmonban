@@ -230,6 +230,7 @@ impl AlertAnalyzer {
         let mut highest_severity = Severity::Info;
         let mut suggested_verdict = PacketVerdict::Accept;
         let mut has_blocking_action = false;
+        let mut has_ban_action = false;
 
         for event in &analysis.events {
             // Track highest severity across all events (drives alert visibility
@@ -259,6 +260,7 @@ impl AlertAnalyzer {
                 DetectionAction::Ban => {
                     suggested_verdict = PacketVerdict::Drop;
                     has_blocking_action = true;
+                    has_ban_action = true;
                 }
                 _ => {}
             }
@@ -287,11 +289,18 @@ impl AlertAnalyzer {
                 suggested_verdict
             }
             BlockPolicy::BlockAfterThreshold { count, window_secs } => {
-                // Check if threshold exceeded
+                // A detector emits action=Ban only after crossing its own
+                // threshold (TRW scan, window classifier, brute force), so the
+                // event is already a confirmed attack: re-gating it behind this
+                // per-event counter meant one confirmed port scan (2-3 deduped
+                // events) could never reach count=5 and never blocked. Drop and
+                // Reject stay per-packet suggestions and keep the counter.
                 let src_ip = analysis.packet.src_ip();
                 let window = Duration::from_secs(*window_secs);
 
-                if self.threshold_tracker.record_and_check(src_ip, *count, window) {
+                if has_ban_action
+                    || self.threshold_tracker.record_and_check(src_ip, *count, window)
+                {
                     suggested_verdict
                 } else {
                     PacketVerdict::Accept
@@ -442,6 +451,22 @@ mod tests {
         let packet = make_test_packet();
         let mut analysis = PacketAnalysis::new(packet);
         analysis.add_event(make_event(Severity::High, DetectionAction::Drop));
+
+        let decision = analyzer.analyze(&mut analysis).await;
+        assert_eq!(decision, AnalyzerDecision::RemoveFlow);
+        assert_eq!(analysis.verdict(), PacketVerdict::Drop);
+    }
+
+    #[tokio::test]
+    async fn test_analyze_ban_action_blocks_on_first_event() {
+        let mut analyzer = AlertAnalyzer::default();
+        let packet = make_test_packet();
+        let mut analysis = PacketAnalysis::new(packet);
+
+        // A detector emits Ban only after its own threshold (confirmed scan,
+        // brute force), so one High+Ban event must block without waiting for
+        // the per-event BlockAfterThreshold counter
+        analysis.add_event(make_event(Severity::High, DetectionAction::Ban));
 
         let decision = analyzer.analyze(&mut analysis).await;
         assert_eq!(decision, AnalyzerDecision::RemoveFlow);

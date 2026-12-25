@@ -26,7 +26,7 @@ use crossbeam_channel::{Receiver, Sender};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::core::{DetectionAction, DetectionEvent, FlowKey, IpProtocol, Packet};
 use crate::database::{BatchedWriterHandle, IntervalStats};
@@ -354,8 +354,13 @@ impl Pipeline {
                                 writer.record_event(event.clone());
                             }
 
+                            debug!(
+                                "pipeline: forwarding {:?} from {} (action {:?})",
+                                event.event_type, event.src_ip, event.action
+                            );
                             if self.event_tx.send(event).await.is_err() {
                                 // Channel closed
+                                warn!("pipeline: event channel closed, stopping pipeline");
                                 return Ok(());
                             }
                         }

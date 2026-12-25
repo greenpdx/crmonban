@@ -11,6 +11,7 @@ pub mod feedback;
 pub mod dbus;
 pub mod dpi;
 pub mod ebpf;
+pub mod ebpf_monitor;
 pub mod firewall;
 pub mod http_detect;
 pub mod intel;
@@ -656,6 +657,7 @@ impl Daemon {
         let dbus_enabled = crmonban.config.dbus.enabled;
         let port_scan_config = crmonban.config.port_scan.clone();
         let dpi_config = crmonban.config.dpi.clone();
+        let ebpf_events_config = crmonban.config.ebpf_events.clone();
         let display_config = crmonban.config.display.clone();
         let packet_engine_config = crmonban.config.packet_engine.clone();
         let db_path = crmonban.config.db_path().to_string_lossy().to_string();
@@ -776,6 +778,21 @@ impl Daemon {
             }))
         } else {
             info!("Deep packet inspection is disabled");
+            None
+        };
+
+        // Spawn eBPF loader event ingestion if enabled
+        let ebpf_events_handle = if ebpf_events_config.enabled {
+            let event_tx_ebpf = event_tx.clone();
+            Some(tokio::spawn(async move {
+                if let Err(e) =
+                    ebpf_monitor::start_ebpf_events(ebpf_events_config, event_tx_ebpf).await
+                {
+                    error!("eBPF event monitor error: {}", e);
+                }
+            }))
+        } else {
+            info!("eBPF event ingestion is disabled");
             None
         };
 
@@ -1103,6 +1120,10 @@ impl Daemon {
             handle.abort();
         }
         if let Some(handle) = dpi_handle {
+            handle.abort();
+        }
+        if let Some(handle) = ebpf_events_handle {
+            // kill_on_drop on the loader child makes this also detach the eBPF programs
             handle.abort();
         }
         if let Some(tx) = engine_shutdown_tx {
@@ -1694,7 +1715,36 @@ async fn start_packet_engine(
         const BAN_DEDUPE_SECS: u64 = 60;
         let mut recently_banned: std::collections::HashMap<std::net::IpAddr, std::time::Instant> =
             std::collections::HashMap::new();
+        // The daemon's Attack arm records to the DB without logging, which made
+        // engine detections invisible in the journal; log them here instead,
+        // deduped per (source, type) so a scan is one line, not one per window.
+        let mut recently_logged: std::collections::HashMap<
+            (std::net::IpAddr, String),
+            std::time::Instant,
+        > = std::collections::HashMap::new();
+        const LOG_DEDUPE_SECS: u64 = 60;
         while let Some(ev) = det_rx.recv().await {
+            debug!(
+                "bridge: received {:?} from {} (action {:?})",
+                ev.event_type, ev.src_ip, ev.action
+            );
+            let log_key = (ev.src_ip, format!("{:?}", ev.event_type));
+            let now = std::time::Instant::now();
+            let logged_recently = recently_logged
+                .get(&log_key)
+                .map(|t| now.duration_since(*t) < std::time::Duration::from_secs(LOG_DEDUPE_SECS))
+                .unwrap_or(false);
+            if !logged_recently {
+                if recently_logged.len() > 100_000 {
+                    recently_logged.clear();
+                }
+                recently_logged.insert(log_key, now);
+                info!(
+                    "packet-engine: {:?} ({:?}) from {} — {}",
+                    ev.event_type, ev.severity, ev.src_ip, ev.message
+                );
+            }
+
             // Audit: record every detection as an attack event.
             let attack = AttackEvent {
                 id: None,
