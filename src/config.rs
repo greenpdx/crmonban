@@ -185,6 +185,29 @@ impl Default for Config {
                             .to_string(),
                         event_type: "failed_auth".to_string(),
                     },
+                    // Dropbear SSH (common on embedded switches/routers) logs auth
+                    // failures with different wording than OpenSSH and as IP:port.
+                    // The greedy ".* from" anchors to the LAST (genuine) IP so a
+                    // crafted username — which Dropbear echoes unescaped — can't
+                    // forge the source address (cf. the pam_unix anti-injection
+                    // pattern below).
+                    PatternConfig {
+                        name: "dropbear_bad_password".to_string(),
+                        regex: r"Bad (?:PAM )?password attempt .* from (?P<ip>\d+\.\d+\.\d+\.\d+)"
+                            .to_string(),
+                        event_type: "failed_auth".to_string(),
+                    },
+                    PatternConfig {
+                        name: "dropbear_nonexistent_user".to_string(),
+                        regex: r"Login attempt for nonexistent user from (?P<ip>\d+\.\d+\.\d+\.\d+)"
+                            .to_string(),
+                        event_type: "invalid_user".to_string(),
+                    },
+                    PatternConfig {
+                        name: "dropbear_exit_before_auth".to_string(),
+                        regex: r"exit before auth from <(?P<ip>\d+\.\d+\.\d+\.\d+)".to_string(),
+                        event_type: "failed_auth".to_string(),
+                    },
                 ],
                 max_failures: 5,
                 find_time: 600,

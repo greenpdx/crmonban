@@ -46,7 +46,13 @@ impl Default for JournalConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            units: vec!["sshd".to_string(), "ssh".to_string()],
+            units: vec![
+                "sshd".to_string(),
+                "ssh".to_string(),
+                // Dropbear is the usual SSH daemon on embedded switches/routers
+                // and logs under its own identifier, not sshd.
+                "dropbear".to_string(),
+            ],
             max_failures: 5,
             find_time: 600,
             ban_time: 3600,
@@ -91,6 +97,25 @@ fn default_ssh_patterns() -> Vec<JournalPatternConfig> {
             name: "bad_protocol".to_string(),
             regex: r"Bad protocol version identification.*from (?P<ip>\d+\.\d+\.\d+\.\d+)".to_string(),
             event_type: "exploit".to_string(),
+        },
+        // Dropbear SSH (embedded switches/routers). Different wording than
+        // OpenSSH, and it logs the client as IP:port. Greedy ".* from" anchors
+        // to the last (genuine) IP so a crafted username Dropbear echoes
+        // unescaped cannot forge the source (cf. pam_auth_failure below).
+        JournalPatternConfig {
+            name: "dropbear_bad_password".to_string(),
+            regex: r"Bad (?:PAM )?password attempt .* from (?P<ip>\d+\.\d+\.\d+\.\d+)".to_string(),
+            event_type: "failed_auth".to_string(),
+        },
+        JournalPatternConfig {
+            name: "dropbear_nonexistent_user".to_string(),
+            regex: r"Login attempt for nonexistent user from (?P<ip>\d+\.\d+\.\d+\.\d+)".to_string(),
+            event_type: "invalid_user".to_string(),
+        },
+        JournalPatternConfig {
+            name: "dropbear_exit_before_auth".to_string(),
+            regex: r"exit before auth from <(?P<ip>\d+\.\d+\.\d+\.\d+)".to_string(),
+            event_type: "failed_auth".to_string(),
         },
         JournalPatternConfig {
             name: "pam_auth_failure".to_string(),
