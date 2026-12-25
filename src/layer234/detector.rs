@@ -82,6 +82,7 @@ impl Detector {
                     tcp.flags.syn,
                     tcp.flags.ack,
                     tcp.flags.rst,
+                    is_stealth_probe(&tcp.flags),
                     pkt.timestamp_ns(),
                 );
                 for hit in hits {
@@ -878,6 +879,18 @@ fn longterm_event(hit: &super::longterm::LongTermHit) -> DetectionEvent {
 /// set) — a single such packet is hand-crafted, so it is caught immediately with
 /// no window and no learning. Returns the detection for a bad combination, or
 /// None for an ordinary one.
+/// A lone-FIN, NULL, or Xmas TCP packet: a stealth-scan recon probe. It carries
+/// no SYN, so TRW's SYN-based first-contact test never sees it; the detector
+/// feeds these into the walk as first contacts so stealth scans are convicted
+/// at any speed. These flag combinations never occur in legitimate traffic —
+/// a graceful close is FIN+ACK, which has `ack` set and so is excluded here.
+pub(crate) fn is_stealth_probe(f: &crate::types::TcpFlags) -> bool {
+    let null = !f.syn && !f.ack && !f.fin && !f.rst && !f.psh && !f.urg;
+    let fin_only = f.fin && !f.syn && !f.ack && !f.rst && !f.psh && !f.urg;
+    let xmas = f.fin && f.psh && f.urg && !f.syn && !f.ack && !f.rst;
+    null || fin_only || xmas
+}
+
 fn detect_invalid_flags(packet: &Packet) -> Option<DetectionEvent> {
     let tcp = packet.tcp()?;
     let f = &tcp.flags;

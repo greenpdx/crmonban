@@ -218,6 +218,16 @@ impl TrwTracker {
 
     /// Feed one inbound TCP packet. Returns any scanners found, which can
     /// include other sources whose attempts just timed out.
+    ///
+    /// `stealth` marks a lone-FIN / NULL / Xmas recon probe: a first contact
+    /// that carries no SYN, so the SYN test below would miss it. Stealth scans
+    /// are first contacts too — the scanner sends one crafted packet per port
+    /// and never follows up, so each one times out as a failed contact and the
+    /// walk convicts the source exactly as it does a SYN scan. Without this a
+    /// stealth scan is invisible to the walk at any speed (the caller still
+    /// raises a per-packet alert, but nothing bans it). A graceful teardown is
+    /// FIN+ACK, which the caller does NOT flag as stealth, so ordinary
+    /// connection closes are not counted.
     #[allow(clippy::too_many_arguments)]
     pub fn observe(
         &mut self,
@@ -228,12 +238,13 @@ impl TrwTracker {
         syn: bool,
         ack: bool,
         rst: bool,
+        stealth: bool,
         now: u64,
     ) -> Vec<TrwHit> {
         let mut hits = self.expire(now);
         let key = AttemptKey { src, dst, sport, dport };
 
-        if syn && !ack {
+        if (syn && !ack) || stealth {
             if self.pending.contains_key(&key) {
                 return hits; // retransmitted SYN, still waiting
             }
@@ -366,12 +377,34 @@ mod tests {
 
     /// One connection attempt. Open ports answer, so the client ACKs right away.
     fn attempt(t: &mut TrwTracker, src: IpAddr, dport: u16, sport: u16, now: u64, rst_on_open: bool) -> Vec<TrwHit> {
-        let mut hits = t.observe(src, SERVER, sport, dport, true, false, false, now);
+        let mut hits = t.observe(src, SERVER, sport, dport, true, false, false, false, now);
         if OPEN.contains(&dport) {
             let (ack, rst) = if rst_on_open { (false, true) } else { (true, false) };
-            hits.extend(t.observe(src, SERVER, sport, dport, false, ack, rst, now + 1_000_000));
+            hits.extend(t.observe(src, SERVER, sport, dport, false, ack, rst, false, now + 1_000_000));
         }
         hits
+    }
+
+    /// One stealth probe (lone FIN / NULL / Xmas): a first contact with no SYN
+    /// and no follow-up, so it always times out as a failed contact.
+    fn stealth(t: &mut TrwTracker, src: IpAddr, dport: u16, sport: u16, now: u64) -> Vec<TrwHit> {
+        t.observe(src, SERVER, sport, dport, false, false, false, true, now)
+    }
+
+    #[test]
+    fn stealth_fin_scan_is_caught_like_a_syn_scan() {
+        let mut t = TrwTracker::with_defaults();
+        let src = ip(10);
+        let mut hits = Vec::new();
+        let mut now = NS;
+        // One FIN probe per closed port, no response ever — the slow-scan shape.
+        for (i, port) in [8001u16, 8002, 8003, 8004, 8005, 8006].iter().enumerate() {
+            hits.extend(stealth(&mut t, src, *port, 40000 + i as u16, now));
+            now += 60 * NS; // a minute apart
+            hits.extend(t.expire(now));
+        }
+        assert_eq!(hits.len(), 1, "stealth scan convicted");
+        assert!(hits[0].failures >= 4, "crossed on failed contacts");
     }
 
     #[test]
@@ -461,8 +494,8 @@ mod tests {
         // Many good contacts to different servers first.
         for n in 0..50u8 {
             let dst = IpAddr::V4(Ipv4Addr::new(10, 0, 1, n));
-            t.observe(src, dst, 40000, 443, true, false, false, now);
-            t.observe(src, dst, 40000, 443, false, true, false, now + 1_000_000);
+            t.observe(src, dst, 40000, 443, true, false, false, false, now);
+            t.observe(src, dst, 40000, 443, false, true, false, false, now + 1_000_000);
             now += NS;
         }
         let mut hits = Vec::new();
@@ -480,7 +513,7 @@ mod tests {
         let src = ip(7);
         // Three SYNs on one tuple to a dead port, then timeout. One failure only.
         for k in 0..3 {
-            t.observe(src, SERVER, 45000, 7777, true, false, false, NS + k * NS);
+            t.observe(src, SERVER, 45000, 7777, true, false, false, false, NS + k * NS);
         }
         t.expire(10 * NS);
         assert_eq!(t.sources[&src].failures, 1);
@@ -514,7 +547,7 @@ mod tests {
         let mut now = NS;
         for i in 0..50_000u32 {
             let src = IpAddr::V4(Ipv4Addr::from(0xC6120000u32 + i));
-            t.observe(src, SERVER, 1234, 80, true, false, false, now);
+            t.observe(src, SERVER, 1234, 80, true, false, false, false, now);
             now += 10_000;
         }
         // A real scanner shows up mid-flood and is still tracked and caught.
@@ -553,7 +586,8 @@ mod tests {
                 last = p.timestamp_ns();
                 hits.extend(t.observe(
                     p.src_ip(), p.dst_ip(), p.src_port(), p.dst_port(),
-                    tcp.flags.syn, tcp.flags.ack, tcp.flags.rst, last,
+                    tcp.flags.syn, tcp.flags.ack, tcp.flags.rst,
+                    crate::layer234::detector::is_stealth_probe(&tcp.flags), last,
                 ));
             }
         }
