@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>crmonban</title>
+
+<!--
+  crmonban dashboard (Vue 3, no build step).
+
+  Served by crmonban-display, which proxies the daemon's IPC socket:
+
+    GET  /api/status   daemon status            -> {"StatusResponse": {...}}
+    GET  /api/stats    attack statistics        -> {"StatsResponse":  {...}}
+    GET  /api/bans     active bans              -> {"BansResponse":   {...}}
+    GET  /api/events   recent events            -> {"EventsResponse": {...}}
+    POST /api/action   ban / unban              <- {"type":"Unban","params":{"ip":...}}
+    GET  /sse          live event stream (Server-Sent Events, one IpcMessage
+                       per event, externally tagged: {"Event": {...}} etc.)
+
+  Layout: header, stat tiles, events-per-minute chart + live feed,
+  active bans table (with ban/unban), recent events table.
+  Each piece is a Vue component whose markup lives in a <script type="text/x-template">
+  block right below the matching component definition's comment.
+-->
+
+<style>
+  /* ---- palette: dark security console ---------------------------------- */
+  :root {
+    color-scheme: dark;
+    --page:      #0b0b0b;   /* page plane            */
+    --surface:   #191919;   /* panels, chart surface */
+    --ink:       #efefef;   /* primary text          */
+    --ink-2:     #9c9c9c;   /* secondary text        */
+    --grid:      #303030;   /* chart gridlines       */
+    --baseline:  #474747;   /* chart axes            */
+    --border:    rgba(255,255,255,0.10);
+    --series-1:  #338ced;   /* the one chart series  */
+    --good:      #0aac23;
+    --warning:   #fbb315;
+    --serious:   #f18a59;
+    --critical:  #dc3c3d;
+  }
+
+  /* ---- base ------------------------------------------------------------- */
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--page); color: var(--ink);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { padding: 0 20px 28px; max-width: 1280px; margin: 0 auto; }
+  button {
+    background: transparent; color: var(--ink-2); border: 1px solid var(--border);
+    border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer;
+  }
+  button:hover { color: var(--ink); border-color: var(--baseline); }
+  button.danger:hover { color: var(--critical); border-color: var(--critical); }
+  input {
+    background: var(--page); color: var(--ink); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 13px;
+  }
+  .muted { color: var(--ink-2); }
+  .mono  { font-variant-numeric: tabular-nums; }
+
+  /* ---- header ------------------------------------------------------------ */
+  header { display: flex; align-items: baseline; gap: 14px; padding: 14px 20px 10px; }
+  header h1 { font-size: 18px; margin: 0; font-weight: 650; }
+  header .sub { color: var(--ink-2); font-size: 13px; }
+  .conn { margin-left: auto; font-size: 13px; color: var(--ink-2); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .dot.up   { background: var(--good); }
+  .dot.down { background: var(--critical); }
+
+  /* ---- stat tiles -------------------------------------------------------- */
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+  .tile .value { font-size: 26px; font-weight: 650; }
+  .tile .label { color: var(--ink-2); font-size: 12px; margin-top: 2px; }
+
+  /* ---- panels ------------------------------------------------------------ */
+  .columns { display: grid; grid-template-columns: 3fr 2fr; gap: 10px; margin-bottom: 14px; }
+  @media (max-width: 900px) { .columns { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; min-width: 0; margin-bottom: 0;
+  }
+  .panel + .panel, main > .panel { margin-bottom: 14px; }
+  .panel h2 {
+    font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 0 0 8px;
+    text-transform: uppercase; letter-spacing: .04em; display: flex; align-items: center;
+  }
+  .panel h2 .spacer { margin-left: auto; }
+  .scroll { max-height: 300px; overflow-y: auto; }
+
+  /* ---- chart ------------------------------------------------------------- */
+  .chart-wrap { position: relative; }
+  .chart-wrap canvas { display: block; width: 100%; height: 220px; }
+  .chart-tooltip {
+    position: absolute; pointer-events: none;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 9px; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+
+  /* ---- live feed ---------------------------------------------------------- */
+  .feed { list-style: none; margin: 0; padding: 0; max-height: 262px; overflow-y: auto; font-size: 13px; }
+  .feed li { padding: 4px 0; border-bottom: 1px solid var(--border); display: flex; gap: 8px; align-items: baseline; }
+  .feed .time { color: var(--ink-2); font-variant-numeric: tabular-nums; flex: none; }
+  .feed .text { overflow-wrap: anywhere; }
+
+  /* severity / action badges: icon + label, never color alone */
+  .badge { font-size: 12px; font-weight: 600; flex: none; }
+  .badge::before { margin-right: 3px; }
+  .badge.info     { color: var(--ink-2); }    .badge.info::before     { content: "·"; }
+  .badge.medium   { color: var(--warning); }  .badge.medium::before   { content: "▲"; }
+  .badge.high     { color: var(--serious); }  .badge.high::before     { content: "▲"; }
+  .badge.critical { color: var(--critical); } .badge.critical::before { content: "✖"; }
+  .badge.scan     { color: var(--serious); }  .badge.scan::before     { content: "▲"; }
+  .badge.ban      { color: var(--critical); } .badge.ban::before      { content: "⛔"; }
+  .badge.unban    { color: var(--good); }     .badge.unban::before    { content: "✓"; }
+
+  /* ---- tables -------------------------------------------------------------- */
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--ink-2); font-weight: 600; font-size: 12px;
+       padding: 4px 8px; border-bottom: 1px solid var(--baseline); }
+  td { padding: 4px 8px; border-bottom: 1px solid var(--border);
+       font-variant-numeric: tabular-nums; vertical-align: baseline; }
+  td.wrap { overflow-wrap: anywhere; font-variant-numeric: normal; }
+
+  /* ---- ban form -------------------------------------------------------------- */
+  .ban-form { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .form-note { font-size: 12px; color: var(--ink-2); margin-top: 6px; }
+</style>
+</head>
+<body>
+
+<div id="app">
+  <header>
+    <h1>crmonban</h1>
+    <span class="sub">{{ hostname }}</span>
+    <span class="sub">{{ uptimeText }}</span>
+    <span class="conn">
+      <span class="dot" :class="live ? 'up' : 'down'"></span>{{ live ? 'live' : 'reconnecting…' }}
+    </span>
+  </header>
+
+  <main>
+    <stat-tiles :status="status" :stats="stats"></stat-tiles>
+
+    <div class="columns">
+      <events-chart :buckets="chartBuckets"></events-chart>
+      <live-feed :items="feed"></live-feed>
+    </div>
+
+    <bans-panel :bans="bans" :total="bansTotal" @changed="refreshBans(); refreshStatus()"></bans-panel>
+
+    <events-panel :events="events"></events-panel>
+  </main>
+</div>
+
+<!-- ======================= component templates ======================= -->
+
+<!-- Stat tiles: the headline numbers. -->
+<script type="text/x-template" id="tpl-stat-tiles">
+  <div class="tiles">
+    <div class="tile" v-for="t in tiles" :key="t.label">
+      <div class="value">{{ t.value }}</div>
+      <div class="label">{{ t.label }}</div>
+    </div>
+  </div>
+</script>
+
+<!-- Events-per-minute line chart with crosshair tooltip and a table view. -->
+<script type="text/x-template" id="tpl-events-chart">
+  <div class="panel">
+    <h2>
+      Events per minute — last hour
+      <span class="spacer"><button @click="showTable = !showTable">{{ showTable ? 'Chart' : 'Table' }}</button></span>
+    </h2>
+
+    <div class="chart-wrap" v-show="!showTable">
+      <canvas ref="canvas"
+              @mousemove="onHover"
+              @mouseleave="hoverIndex = null"></canvas>
+      <div class="chart-tooltip" v-if="hovered" :style="tooltipStyle">
+        {{ hovered.label }} — {{ hovered.v }} {{ hovered.v === 1 ? 'event' : 'events' }}
+      </div>
+    </div>
+
+    <!-- Accessible alternative to the canvas -->
+    <div class="scroll" v-show="showTable">
+      <table>
+        <thead><tr><th>Minute</th><th>Events</th></tr></thead>
+        <tbody>
+          <tr v-for="b in nonEmptyBuckets" :key="b.minute">
+            <td>{{ b.label }}</td><td>{{ b.v }}</td>
+          </tr>
+          <tr v-if="!nonEmptyBuckets.length"><td colspan="2" class="muted">no events in the last hour</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</script>
+
+<!-- Live feed: one line per streamed event, newest first. -->
+<script type="text/x-template" id="tpl-live-feed">
+  <div class="panel">
+    <h2>Live feed</h2>
+    <ul class="feed">
+      <li v-for="item in items" :key="item.key">
+        <span class="time">{{ item.time }}</span>
+        <span class="badge" :class="item.badge">{{ item.badgeLabel }}</span>
+        <span class="text"><span class="mono">{{ item.ip }}</span> {{ item.text }}</span>
+      </li>
+      <li v-if="!items.length"><span class="muted">waiting for events…</span></li>
+    </ul>
+  </div>
+</script>
+
+<!-- Active bans: table with unban buttons, plus a manual ban form. -->
+<script type="text/x-template" id="tpl-bans-panel">
+  <div class="panel">
+    <h2>Active bans <span class="spacer muted">{{ total }} total</span></h2>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>IP</th><th>Reason</th><th>Source</th><th>Expires</th><th>Count</th><th></th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="b in bans" :key="b.ip">
+            <td class="mono">{{ b.ip }}</td>
+            <td class="wrap">{{ b.reason }}</td>
+            <td>{{ b.source }}</td>
+            <td>{{ expiresText(b) }}</td>
+            <td>{{ b.ban_count }}</td>
+            <td><button class="danger" :disabled="busy === b.ip" @click="unban(b.ip)">Unban</button></td>
+          </tr>
+          <tr v-if="!bans.length"><td colspan="6" class="muted">no active bans</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <form class="ban-form" @submit.prevent="ban">
+      <input v-model.trim="form.ip" placeholder="IP address" required size="18">
+      <input v-model.trim="form.duration" placeholder="seconds (empty = 1h)" size="16">
+      <input v-model.trim="form.reason" placeholder="reason" size="28">
+      <button type="submit">Ban</button>
+    </form>
+    <div class="form-note">{{ note }}</div>
+  </div>
+</script>
+
+<!-- Recent events table (from the daemon's database). -->
+<script type="text/x-template" id="tpl-events-panel">
+  <div class="panel">
+    <h2>Recent events</h2>
+    <div class="scroll">
+      <table>
+        <thead>
+          <tr><th>Time</th><th>IP</th><th>Service</th><th>Type</th><th>Details</th><th>Banned</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="e in events" :key="e.id">
+            <td>{{ timeOf(e.timestamp) }}</td>
+            <td class="mono">{{ e.ip }}</td>
+            <td>{{ e.service }}</td>
+            <td>{{ e.event_type }}</td>
+            <td class="wrap muted">{{ e.details || '' }}</td>
+            <td><span v-if="e.banned" class="badge ban">banned</span></td>
+          </tr>
+          <tr v-if="!events.length"><td colspan="6" class="muted">no events recorded</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</script>
+
+<script src="/vendor/vue.js"></script>
+<script>
+"use strict";
+
+/* ======================= small shared helpers ======================= */
+
+/** Producers disagree on units: normalize an epoch that may be s or ms to ms. */
+function toMillis(t) { return t > 1e12 ? t : t * 1000; }
+
+function timeOf(t) { return new Date(toMillis(t)).toLocaleTimeString([], { hour12: false }); }
+
+function minuteLabel(ms) { return timeOf(ms / 1000).slice(0, 5); }
+
+function formatNumber(n) { return n == null ? '—' : Number(n).toLocaleString(); }
+
+/** "in 42s" / "in 7m" / "in 3h" / "in 2d" for ban expiry. */
+function relative(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return s + 's';
+  const m = Math.round(s / 60); if (m < 90) return m + 'm';
+  const h = Math.round(m / 60); if (h < 36) return h + 'h';
+  return Math.round(h / 24) + 'd';
+}
+
+/** GET/POST a JSON endpoint; throws with the server's error text. */
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const json = await response.json();
+  if (!response.ok) throw new Error(json.error || json.message || String(response.status));
+  return json;
+}
+
+/** IpcMessage JSON is internally tagged ({"type":"StatusResponse","data":{...}}). */
+function unwrap(message) { return message.data; }
+
+/** Map a 1-10 severity to a badge class + label (icon comes from CSS). */
+function severityBadge(severity) {
+  if (severity >= 9) return ['critical', 'critical'];
+  if (severity >= 7) return ['high', 'high'];
+  if (severity >= 4) return ['medium', 'medium'];
+  return ['info', 'low'];
+}
+
+/* ======================= components ======================= */
+
+const StatTiles = {
+  template: '#tpl-stat-tiles',
+  props: { status: Object, stats: Object },
+  computed: {
+    tiles() {
+      return [
+        { label: 'Active bans',        value: formatNumber(this.status?.active_bans) },
+        { label: 'Events, last hour',  value: formatNumber(this.stats?.events_this_hour) },
+        { label: 'Events, 24 h',       value: formatNumber(this.stats?.events_today) },
+        { label: 'Events, total',      value: formatNumber(this.stats?.total_events) },
+        { label: 'Processed this run', value: formatNumber(this.status?.events_processed) },
+      ];
+    },
+  },
+};
+
+/**
+ * Single-series canvas line chart. The parent owns the data (60 one-minute
+ * buckets); this component only draws. Hover shows a crosshair + tooltip;
+ * the Table button swaps in a plain table of the same numbers.
+ */
+const EventsChart = {
+  template: '#tpl-events-chart',
+  props: { buckets: Array },           // [{minute (epoch ms), v (count)}]
+  data() {
+    return { showTable: false, hoverIndex: null, tooltipStyle: {} };
+  },
+  computed: {
+    hovered() {
+      if (this.hoverIndex == null) return null;
+      const b = this.buckets[this.hoverIndex];
+      return b && { ...b, label: minuteLabel(b.minute) };
+    },
+    nonEmptyBuckets() {
+      return this.buckets.filter(b => b.v > 0).reverse()
+        .map(b => ({ ...b, label: minuteLabel(b.minute) }));
+    },
+  },
+  watch: {
+    buckets: { handler() { this.$nextTick(this.draw); }, deep: true },
+    hoverIndex() { this.draw(); },
+  },
+  mounted() {
+    this.draw();
+    window.addEventListener('resize', this.draw);
+  },
+  unmounted() {
+    window.removeEventListener('resize', this.draw);
+  },
+  methods: {
+    pad() { return { left: 34, right: 8, top: 8, bottom: 20 }; },
+
+    onHover(event) {
+      const rect = this.$refs.canvas.getBoundingClientRect();
+      const { left, right } = this.pad();
+      const plotWidth = rect.width - left - right;
+      const fraction = (event.clientX - rect.left - left) / plotWidth;
+      const last = this.buckets.length - 1;
+      this.hoverIndex = Math.max(0, Math.min(last, Math.round(fraction * last)));
+    },
+
+    draw() {
+      const canvas = this.$refs.canvas;
+      if (!canvas || !this.buckets.length) return;
+      const palette = getComputedStyle(document.documentElement);
+      const color = name => palette.getPropertyValue(name).trim();
+
+      const dpr = window.devicePixelRatio || 1;
+      const width = canvas.clientWidth, height = canvas.clientHeight;
+      if (canvas.width !== width * dpr) {
+        canvas.width = width * dpr;
+        canvas.height = height * dpr;
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const { left, right, top, bottom } = this.pad();
+      const plotWidth = width - left - right;
+      const plotHeight = height - top - bottom;
+      const data = this.buckets;
+      const maxValue = Math.max(4, ...data.map(b => b.v));
+      const x = i => left + plotWidth * i / (data.length - 1);
+      const y = v => top + plotHeight * (1 - v / maxValue);
+
+      // Recessive gridlines with y-axis tick labels.
+      ctx.strokeStyle = color('--grid');
+      ctx.lineWidth = 1;
+      ctx.fillStyle = color('--ink-2');
+      ctx.font = '11px system-ui, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      const ySteps = 4;
+      for (let i = 0; i <= ySteps; i++) {
+        const value = Math.round(maxValue * i / ySteps);
+        const yy = y(value) + 0.5;
+        ctx.beginPath(); ctx.moveTo(left, yy); ctx.lineTo(width - right, yy); ctx.stroke();
+        ctx.fillText(String(value), left - 6, yy);
+      }
+
+      // X-axis labels every 15 minutes.
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      for (let i = 0; i < data.length; i += 15) {
+        ctx.fillText(minuteLabel(data[i].minute), x(i), height - bottom + 5);
+      }
+
+      // Baseline.
+      ctx.strokeStyle = color('--baseline');
+      ctx.beginPath(); ctx.moveTo(left, y(0) + 0.5); ctx.lineTo(width - right, y(0) + 0.5); ctx.stroke();
+
+      // The series: a 2px line.
+      ctx.strokeStyle = color('--series-1');
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      data.forEach((b, i) => i ? ctx.lineTo(x(i), y(b.v)) : ctx.moveTo(x(i), y(b.v)));
+      ctx.stroke();
+
+      // Crosshair + ringed marker under the cursor.
+      if (this.hoverIndex != null) {
+        const b = data[this.hoverIndex];
+        const hx = x(this.hoverIndex);
+        ctx.strokeStyle = color('--baseline');
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(hx + 0.5, top); ctx.lineTo(hx + 0.5, height - bottom); ctx.stroke();
+        ctx.fillStyle = color('--series-1');
+        ctx.beginPath(); ctx.arc(hx, y(b.v), 4, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = color('--surface');
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Position the HTML tooltip near the marker, clamped to the panel.
+        const tooltipWidth = 130;
+        this.tooltipStyle = {
+          left: Math.min(Math.max(hx - tooltipWidth / 2, 0), width - tooltipWidth) + 'px',
+          top: Math.max(y(b.v) - 34, 0) + 'px',
+        };
+      }
+    },
+  },
+};
+
+const LiveFeed = {
+  template: '#tpl-live-feed',
+  props: { items: Array },   // newest first; shaped by the root's SSE handler
+};
+
+const BansPanel = {
+  template: '#tpl-bans-panel',
+  props: { bans: Array, total: Number },
+  emits: ['changed'],
+  data() {
+    return { form: { ip: '', duration: '', reason: '' }, note: '', busy: null };
+  },
+  methods: {
+    expiresText(ban) {
+      if (ban.expires_at == null) return 'permanent';
+      return 'in ' + relative(toMillis(ban.expires_at) - Date.now());
+    },
+    async act(action, okNote) {
+      try {
+        await api('/api/action', { method: 'POST', body: JSON.stringify(action) });
+        this.note = okNote;
+        this.$emit('changed');
+      } catch (err) {
+        this.note = 'failed: ' + err.message;
+      }
+    },
+    async unban(ip) {
+      this.busy = ip;
+      await this.act({ type: 'Unban', params: { ip } }, 'unbanned ' + ip);
+      this.busy = null;
+    },
+    async ban() {
+      const seconds = parseInt(this.form.duration, 10);
+      await this.act({
+        type: 'Ban',
+        params: {
+          ip: this.form.ip,
+          reason: this.form.reason || 'Manual ban (dashboard)',
+          duration_secs: Number.isFinite(seconds) ? seconds : 3600,
+        },
+      }, 'banned ' + this.form.ip);
+      this.form = { ip: '', duration: '', reason: '' };
+    },
+  },
+};
+
+const EventsPanel = {
+  template: '#tpl-events-panel',
+  props: { events: Array },
+  methods: { timeOf },
+};
+
+/* ======================= root app ======================= */
+
+Vue.createApp({
+  components: {
+    'stat-tiles': StatTiles,
+    'events-chart': EventsChart,
+    'live-feed': LiveFeed,
+    'bans-panel': BansPanel,
+    'events-panel': EventsPanel,
+  },
+
+  data() {
+    return {
+      hostname: location.hostname || 'gateway',
+      live: false,          // SSE connection state
+      status: null,         // StatusResponse
+      stats: null,          // StatsResponse
+      bans: [],             // BanInfo[]
+      bansTotal: 0,
+      events: [],           // EventInfo[]
+      feed: [],             // live feed items, newest first
+      minuteCounts: {},     // epoch-minute (ms) -> event count, feeds the chart
+      clock: Date.now(),    // bumped every 15 s so the chart window slides
+      feedSerial: 0,
+    };
+  },
+
+  computed: {
+    uptimeText() {
+      const s = this.status?.uptime_secs;
+      if (s == null) return '';
+      const days = Math.floor(s / 86400);
+      const hours = Math.floor(s % 86400 / 3600);
+      const minutes = Math.floor(s % 3600 / 60);
+      return 'up ' + (days ? days + 'd ' : '') + hours + 'h ' + minutes + 'm';
+    },
+
+    /** The last 60 one-minute buckets, zero-filled, oldest first. */
+    chartBuckets() {
+      const nowMinute = Math.floor(this.clock / 60000) * 60000;
+      const buckets = [];
+      for (let i = 59; i >= 0; i--) {
+        const minute = nowMinute - i * 60000;
+        buckets.push({ minute, v: this.minuteCounts[minute] || 0 });
+      }
+      return buckets;
+    },
+  },
+
+  methods: {
+    countEvent(timestampMs) {
+      const minute = Math.floor(timestampMs / 60000) * 60000;
+      this.minuteCounts[minute] = (this.minuteCounts[minute] || 0) + 1;
+    },
+
+    pushFeed(badge, badgeLabel, timestampMs, ip, text) {
+      this.feed.unshift({
+        key: ++this.feedSerial,
+        time: timeOf(timestampMs / 1000),
+        badge, badgeLabel, ip, text,
+      });
+      if (this.feed.length > 200) this.feed.pop();
+    },
+
+    async refreshStatus() {
+      try { this.status = unwrap(await api('/api/status')); } catch {}
+      try { this.stats = unwrap(await api('/api/stats')); } catch {}
+    },
+
+    async refreshBans() {
+      try {
+        const r = unwrap(await api('/api/bans'));
+        this.bans = r.bans;
+        this.bansTotal = r.total;
+      } catch {}
+    },
+
+    async refreshEvents() {
+      try {
+        const r = unwrap(await api('/api/events?limit=100'));
+        this.events = r.events;
+        // Rebuild the chart's counts from recorded history, so a reload
+        // doesn't start from an empty graph.
+        this.minuteCounts = {};
+        for (const e of r.events) this.countEvent(toMillis(e.timestamp));
+      } catch {}
+    },
+
+    /** One handler per streamed IpcMessage kind. */
+    onStreamMessage(message) {
+      const kind = message.type;
+      const body = message.data;
+      const ts = body?.timestamp ? toMillis(body.timestamp) : Date.now();
+
+      if (kind === 'Event') {
+        this.countEvent(ts);
+        const [badge, label] = severityBadge(body.severity);
+        this.pushFeed(badge, label, ts, body.src_ip, body.event_type + ' — ' + body.description);
+        this.refreshEvents();
+      } else if (kind === 'Scan') {
+        this.countEvent(ts);
+        const detail = body.classification + ', ' + body.ports_scanned + ' ports'
+          + (body.scan_type ? ' (' + body.scan_type + ')' : '');
+        this.pushFeed('scan', 'scan', ts, body.src_ip, detail);
+      } else if (kind === 'Ban') {
+        const adding = body.action === 'add';
+        this.pushFeed(adding ? 'ban' : 'unban', adding ? 'ban' : 'unban', ts,
+          body.ip, adding ? (body.reason || '') : '');
+        this.refreshBans();
+        this.refreshStatus();
+      } else if (kind === 'System') {
+        this.pushFeed('info', 'system', ts, '',
+          body.event_type + (body.details ? ' — ' + body.details : ''));
+      }
+    },
+
+    connectStream() {
+      const stream = new EventSource('/sse');
+      stream.onopen = () => { this.live = true; };
+      stream.onerror = () => { this.live = false; };   // EventSource retries itself
+      stream.onmessage = m => {
+        try { this.onStreamMessage(JSON.parse(m.data)); } catch {}
+      };
+    },
+  },
+
+  mounted() {
+    this.connectStream();
+    this.refreshStatus();
+    this.refreshBans();
+    this.refreshEvents();
+    setInterval(this.refreshStatus, 5000);
+    setInterval(this.refreshBans, 10000);
+    setInterval(() => { this.clock = Date.now(); }, 15000);
+  },
+}).mount('#app');
+</script>
+</body>
+</html>
