@@ -257,58 +257,130 @@ impl Database {
             "#,
         )?;
 
+        // Migration: ban rows are now the IP's permanent offense record —
+        // repeat-offender escalation needs prior bans to survive unban and
+        // expiry. active=1 marks the currently enforced ones; unban/expiry
+        // flips it to 0 instead of deleting. Ignore "duplicate column" on
+        // databases that already migrated.
+        let _ = conn.execute(
+            "ALTER TABLE bans ADD COLUMN active INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+
         Ok(())
     }
 
     // ==================== Ban Operations ====================
 
-    /// Add a new ban or update existing
+    /// Add a new ban or update existing. One row per IP, kept forever as the
+    /// offense record. ban_count counts ban EPISODES: a re-ban while a ban is
+    /// still active (a second detector reporting the same incident) refreshes
+    /// the row but does not increment it; a ban of a currently inactive row is
+    /// a new episode and does.
     pub fn add_ban(&self, ban: &Ban) -> Result<i64> {
         let conn = self.lock()?;
 
-        // Check if already banned
-        let existing: Option<i64> = conn
+        let existing: Option<(i64, bool, Option<String>)> = conn
             .query_row(
-                "SELECT id FROM bans WHERE ip = ?",
+                "SELECT id, active, expires_at FROM bans WHERE ip = ?",
                 [ban.ip.to_string()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
             )
             .optional()?;
 
-        if let Some(id) = existing {
-            // Update existing ban
-            conn.execute(
-                "UPDATE bans SET reason = ?, source = ?, expires_at = ?, ban_count = ban_count + 1 WHERE id = ?",
-                params![
-                    ban.reason,
-                    ban.source.to_string(),
-                    ban.expires_at.map(|t| t.to_rfc3339()),
-                    id
-                ],
-            )?;
-            Ok(id)
-        } else {
-            // Insert new ban
-            conn.execute(
-                "INSERT INTO bans (ip, reason, source, created_at, expires_at, ban_count) VALUES (?, ?, ?, ?, ?, ?)",
-                params![
-                    ban.ip.to_string(),
-                    ban.reason,
-                    ban.source.to_string(),
-                    ban.created_at.to_rfc3339(),
-                    ban.expires_at.map(|t| t.to_rfc3339()),
-                    ban.ban_count
-                ],
-            )?;
-            Ok(conn.last_insert_rowid())
+        match existing {
+            Some((id, true, old_expires)) => {
+                // Same episode: refresh reason/source, keep the count, and
+                // never SHORTEN the sentence — a detector re-firing at ban
+                // time must not reset an escalated expiry to its own base
+                // duration. NULL (permanent) wins.
+                let old_parsed = old_expires
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|t| t.with_timezone(&Utc));
+                let new_expires = match (old_expires.is_some(), old_parsed, ban.expires_at) {
+                    (false, _, _) | (_, _, None) => None,
+                    (true, Some(old), Some(new)) => Some(old.max(new)),
+                    (true, None, new) => new, // unparseable old value: take the new one
+                };
+                conn.execute(
+                    "UPDATE bans SET reason = ?, source = ?, expires_at = ? WHERE id = ?",
+                    params![
+                        ban.reason,
+                        ban.source.to_string(),
+                        new_expires.map(|t| t.to_rfc3339()),
+                        id
+                    ],
+                )?;
+                Ok(id)
+            }
+            Some((id, false, _)) => {
+                // New episode for a known offender.
+                conn.execute(
+                    "UPDATE bans SET reason = ?, source = ?, created_at = ?, expires_at = ?, \
+                     ban_count = ban_count + 1, active = 1 WHERE id = ?",
+                    params![
+                        ban.reason,
+                        ban.source.to_string(),
+                        ban.created_at.to_rfc3339(),
+                        ban.expires_at.map(|t| t.to_rfc3339()),
+                        id
+                    ],
+                )?;
+                Ok(id)
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO bans (ip, reason, source, created_at, expires_at, ban_count, active) VALUES (?, ?, ?, ?, ?, ?, 1)",
+                    params![
+                        ban.ip.to_string(),
+                        ban.reason,
+                        ban.source.to_string(),
+                        ban.created_at.to_rfc3339(),
+                        ban.expires_at.map(|t| t.to_rfc3339()),
+                        ban.ban_count
+                    ],
+                )?;
+                Ok(conn.last_insert_rowid())
+            }
         }
     }
 
-    /// Remove a ban by IP
+    /// Remove a ban by IP. The row survives as offense history (active = 0);
+    /// only clear_ban_history (flush) deletes rows.
     pub fn remove_ban(&self, ip: &IpAddr) -> Result<bool> {
         let conn = self.lock()?;
-        let rows = conn.execute("DELETE FROM bans WHERE ip = ?", [ip.to_string()])?;
+        let rows = conn.execute(
+            "UPDATE bans SET active = 0 WHERE ip = ? AND active = 1",
+            [ip.to_string()],
+        )?;
         Ok(rows > 0)
+    }
+
+    /// Offense record for an IP, active or not: (episodes, start of the most
+    /// recent episode, currently active).
+    pub fn ban_history(&self, ip: &IpAddr) -> Result<Option<(u32, DateTime<Utc>, bool)>> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT ban_count, created_at, active FROM bans WHERE ip = ?",
+            [ip.to_string()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    parse_datetime(&row.get::<_, String>(1)?)?,
+                    row.get::<_, i64>(2)? != 0,
+                ))
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Delete ALL ban rows, history included. Only for `crmonban flush`,
+    /// which is the explicit start-from-zero command.
+    pub fn clear_ban_history(&self) -> Result<usize> {
+        let conn = self.lock()?;
+        Ok(conn.execute("DELETE FROM bans", [])?)
     }
 
     /// Get a ban by IP
@@ -316,7 +388,7 @@ impl Database {
         let conn = self.lock()?;
 
         conn.query_row(
-            "SELECT id, ip, reason, source, created_at, expires_at, ban_count FROM bans WHERE ip = ?",
+            "SELECT id, ip, reason, source, created_at, expires_at, ban_count FROM bans WHERE ip = ? AND active = 1",
             [ip.to_string()],
             |row| {
                 Ok(Ban {
@@ -341,7 +413,7 @@ impl Database {
 
         let mut stmt = conn.prepare(
             "SELECT id, ip, reason, source, created_at, expires_at, ban_count FROM bans
-             WHERE expires_at IS NULL OR expires_at > ?",
+             WHERE active = 1 AND (expires_at IS NULL OR expires_at > ?)",
         )?;
 
         let bans = stmt
@@ -368,7 +440,7 @@ impl Database {
 
         let mut stmt = conn.prepare(
             "SELECT id, ip, reason, source, created_at, expires_at, ban_count FROM bans
-             WHERE expires_at IS NOT NULL AND expires_at <= ?",
+             WHERE active = 1 AND expires_at IS NOT NULL AND expires_at <= ?",
         )?;
 
         let bans = stmt
@@ -699,7 +771,7 @@ impl Database {
         let total_bans = total_bans as u64;
 
         let active_bans: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM bans WHERE expires_at IS NULL OR expires_at > ?",
+            "SELECT COUNT(*) FROM bans WHERE active = 1 AND (expires_at IS NULL OR expires_at > ?)",
             [now.to_rfc3339()],
             |row| row.get(0),
         )?;
@@ -799,6 +871,45 @@ impl Database {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn test_ban_history_survives_unban_and_counts_episodes() {
+        let db = Database::open_memory().unwrap();
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let mk = || Ban::new(ip, "scan".to_string(), BanSource::Manual, Some(3600));
+
+        // Episode 1.
+        db.add_ban(&mk()).unwrap();
+        let (count, _, active) = db.ban_history(&ip).unwrap().unwrap();
+        assert_eq!((count, active), (1, true));
+
+        // Second detector reports the SAME incident while the ban is active:
+        // refresh, not a new episode — and a shorter duration must never cut
+        // the existing sentence.
+        let long_expiry = db.get_ban(&ip).unwrap().unwrap().expires_at.unwrap();
+        db.add_ban(&Ban::new(ip, "re-fire".to_string(), BanSource::Manual, Some(60)))
+            .unwrap();
+        assert_eq!(db.ban_history(&ip).unwrap().unwrap().0, 1);
+        assert_eq!(db.get_ban(&ip).unwrap().unwrap().expires_at.unwrap(), long_expiry);
+
+        // Unban: no longer active, but the record survives.
+        assert!(db.remove_ban(&ip).unwrap());
+        assert!(db.get_ban(&ip).unwrap().is_none());
+        assert!(db.get_active_bans().unwrap().is_empty());
+        let (count, _, active) = db.ban_history(&ip).unwrap().unwrap();
+        assert_eq!((count, active), (1, false));
+
+        // Episode 2: the offender comes back.
+        db.add_ban(&mk()).unwrap();
+        let (count, _, active) = db.ban_history(&ip).unwrap().unwrap();
+        assert_eq!((count, active), (2, true));
+        assert_eq!(db.get_active_bans().unwrap().len(), 1);
+
+        // Flush wipes history entirely.
+        db.remove_ban(&ip).unwrap();
+        assert!(db.clear_ban_history().unwrap() >= 1);
+        assert!(db.ban_history(&ip).unwrap().is_none());
+    }
 
     #[test]
     fn test_ban_operations() {
