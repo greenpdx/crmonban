@@ -848,11 +848,24 @@ impl Daemon {
             None
         };
 
+        // Channel feeding the malware detector's packet-based analyzers (port
+        // hopping, DNS covert channel) from the DPI packet loop. Created only
+        // when a packet-based analyzer and DPI are both enabled — those
+        // analyzers can only see traffic through DPI's inline capture.
+        let (malware_obs_tx, malware_obs_rx) = if dpi_config.enabled
+            && (dns_monitor_config.enabled || port_hopping_config.enabled)
+        {
+            let (tx, rx) = mpsc::channel::<malware_detect::MalwareObs>(1024);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+
         // Spawn DPI task if enabled
         let dpi_handle = if dpi_config.enabled {
             let event_tx_dpi = event_tx.clone();
             Some(tokio::spawn(async move {
-                if let Err(e) = dpi::start_dpi(dpi_config, event_tx_dpi).await {
+                if let Err(e) = dpi::start_dpi(dpi_config, event_tx_dpi, malware_obs_tx).await {
                     error!("DPI error: {}", e);
                 }
             }))
@@ -893,6 +906,7 @@ impl Daemon {
                     port_hopping_config,
                     malware_db,
                     event_tx_mw,
+                    malware_obs_rx,
                 )
                 .await
                 {

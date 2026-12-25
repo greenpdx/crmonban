@@ -540,8 +540,50 @@ impl DpiEngine {
     }
 }
 
+/// Extract the cheap facts the malware detector's packet-based analyzers need
+/// from one raw IP packet and hand them to its task over the channel. This is a
+/// second slice of the same bytes DPI inspects: DPI's own parser only reads TCP
+/// and never sees UDP, so port-hopping and DNS detection need their own read.
+/// Uses `try_send` so a slow or full consumer never stalls the verdict path —
+/// dropping the odd observation is fine for a statistical detector.
+fn feed_malware_obs(data: &[u8], tx: &mpsc::Sender<crate::malware_detect::MalwareObs>) {
+    use crate::malware_detect::MalwareObs;
+    use etherparse::{InternetSlice, TransportSlice};
+
+    let packet = match SlicedPacket::from_ip(data) {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let src_ip = match &packet.net {
+        Some(InternetSlice::Ipv4(ipv4)) => IpAddr::V4(ipv4.header().source().into()),
+        Some(InternetSlice::Ipv6(ipv6)) => IpAddr::V6(ipv6.header().source().into()),
+        _ => return,
+    };
+    match &packet.transport {
+        // Only connection initiations (SYN without ACK): a client dialing a
+        // service port, so server replies to ephemeral ports aren't counted.
+        Some(TransportSlice::Tcp(tcp)) if tcp.syn() && !tcp.ack() => {
+            let _ = tx.try_send(MalwareObs::PortAccess {
+                ip: src_ip,
+                port: tcp.destination_port(),
+            });
+        }
+        Some(TransportSlice::Udp(udp)) if udp.destination_port() == 53 => {
+            let _ = tx.try_send(MalwareObs::DnsQuery {
+                ip: src_ip,
+                payload: udp.payload().to_vec(),
+            });
+        }
+        _ => {}
+    }
+}
+
 /// Start DPI processing loop
-pub async fn start_dpi(config: DpiConfig, event_tx: mpsc::Sender<MonitorEvent>) -> Result<()> {
+pub async fn start_dpi(
+    config: DpiConfig,
+    event_tx: mpsc::Sender<MonitorEvent>,
+    malware_obs_tx: Option<mpsc::Sender<crate::malware_detect::MalwareObs>>,
+) -> Result<()> {
     if !config.enabled {
         info!("DPI is disabled");
         return Ok(());
@@ -579,6 +621,12 @@ pub async fn start_dpi(config: DpiConfig, event_tx: mpsc::Sender<MonitorEvent>) 
             match queue.recv() {
                 Ok(mut msg) => {
                     let data = msg.get_payload();
+
+                    // Mirror the packet to the malware detector's packet-based
+                    // analyzers, if wired. Non-blocking; never affects verdict.
+                    if let Some(tx) = &malware_obs_tx {
+                        feed_malware_obs(data, tx);
+                    }
 
                     let (verdict, threat_info) = {
                         match engine_clone.lock() {
