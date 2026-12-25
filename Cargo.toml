@@ -76,8 +76,10 @@ serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 toml = "*"
 
-# HTTP client for intel gathering
-reqwest = { version = "*", features = ["json", "query"] }
+# HTTP client for intel gathering.
+# rustls-tls (pure Rust) instead of the default native-tls, so the build has no
+# OpenSSL C dependency and cross-compiles to any architecture unchanged.
+reqwest = { version = "*", default-features = false, features = ["json", "query", "rustls"] }
 flate2 = "1"
 tar = "0.4"
 
@@ -126,8 +128,9 @@ colored = "*"
 nfq = "0.2"
 ctrlc = "3.4"
 
-# Email alerts
-lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-native-tls", "smtp-transport", "builder"] }
+# Email alerts. rustls instead of native-tls, for the same OpenSSL-free,
+# cross-compilable reason as reqwest above.
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder"] }
 
 # Utilities
 dotenvy = "0.15"
@@ -190,7 +193,52 @@ name = "crmonban"
 path = "src/lib.rs"
 
 [features]
-default = ["nids", "all-protocols"]
+default = ["nids", "all-protocols", "testing"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# monban-lite: an architecture-agnostic build for embedded gateways and switches
+# (OpenWrt / SONiC / DENT / vendor Linux on ARM, MIPS, …). It keeps the full
+# inline IPS — nftables ban engine, NFQUEUE DPI, log/journald monitors,
+# port-scan, TRW/layer234, the signature + protocol analyzers, and the host
+# malware detector (BPF syscall monitor + port hopping + DNS covert channel) —
+# and drops what is cleanly separable and heavy or non-portable: the `burn` ML
+# models and ML scorer, pipeline profiling, the LLM integration, wireless,
+# Hyperscan (x86 C library), and the benchmark/test harness.
+#
+# The protocol analyzers reference the signature engine throughout, and
+# flow/protocols build on the shared core/engine pipeline types, so those stay
+# in (the biggest offenders — burn, Hyperscan — are already out of the default
+# build). Portability comes from rustls (no OpenSSL), the size profile below,
+# and the arch-correct BPF syscall match in malware_detect. For the smallest
+# runtime footprint on a constrained device, also disable heavy subsystems in
+# config: [signatures].enabled=false skips loading the ET ruleset (the largest
+# memory user) and [packet_engine].enabled=false runs NFQUEUE-only — freeing
+# that memory without a different binary.
+#
+# Build the daemon with:
+#   cargo build --release --no-default-features --features lite --bin crmonban
+lite = [
+    "signatures",
+    "flow-tracking",
+    "protocols",
+    "all-protocols",
+    "threat-intel",
+    # ml-detection is the lightweight anomaly scorer (rand/bincode/parking_lot,
+    # all tiny pure Rust) and is woven through the packet-engine worker pipeline;
+    # the heavy neural-net models live in ml-advanced, which stays out. Keeping
+    # it avoids gating the ML stage out of the engine for no real size saving.
+    "ml-detection",
+    "correlation",
+    "packet-engine",
+    "parallel",
+]
+# As lite, plus D-Bus daemon control (needs a system bus on the target).
+lite-dbus = ["lite", "dbus"]
+
+# Benchmark / synthetic-traffic / closed-loop test harness (src/testing). Part
+# of default builds; excluded from lite because it pulls the packet engine, the
+# ML RNG and libpcap, none of which a production gateway needs.
+testing = []
 
 # D-Bus integration for daemon control
 dbus = ["dep:zbus"]
