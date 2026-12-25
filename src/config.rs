@@ -56,6 +56,9 @@ pub struct Config {
     pub ebpf_events: EbpfEventsConfig,
 
     #[serde(default)]
+    pub repeat_offender: RepeatOffenderConfig,
+
+    #[serde(default)]
     pub tls_proxy: TlsProxyConfig,
 
     #[serde(default)]
@@ -222,6 +225,7 @@ impl Default for Config {
             port_scan: PortScanConfig::default(),
             dpi: DpiConfig::default(),
             ebpf_events: EbpfEventsConfig::default(),
+            repeat_offender: RepeatOffenderConfig::default(),
             tls_proxy: TlsProxyConfig::default(),
             port_rules: PortRulesConfig::default(),
             ebpf_malware: EbpfMalwareConfig::default(),
@@ -1189,6 +1193,54 @@ impl Default for DpiConfig {
 }
 
 /// eBPF loader event ingestion: run the crmonban-bpf loader as a child
+/// Repeat-offender ban escalation (fail2ban-style incremental banning).
+/// Each NEW ban episode of an IP whose previous episode started within
+/// history_days multiplies the ban duration: base × multiplier^(prior
+/// episodes), capped at max_ban_secs. A re-ban while a ban is still active
+/// (a second detector reporting the same incident) never escalates. Ban rows
+/// survive unban/expiry as the offense record; `crmonban flush` erases it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepeatOffenderConfig {
+    /// Enable escalation
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Duration multiplier per prior episode (8: 1h → 8h → 2.7d → 21d → cap)
+    #[serde(default = "default_repeat_multiplier")]
+    pub multiplier: u32,
+
+    /// Longest escalated ban in seconds (default 30 days)
+    #[serde(default = "default_repeat_max_ban_secs")]
+    pub max_ban_secs: i64,
+
+    /// A prior episode older than this many days no longer counts
+    #[serde(default = "default_repeat_history_days")]
+    pub history_days: u32,
+}
+
+fn default_repeat_multiplier() -> u32 {
+    8
+}
+
+fn default_repeat_max_ban_secs() -> i64 {
+    2_592_000 // 30 days
+}
+
+fn default_repeat_history_days() -> u32 {
+    30
+}
+
+impl Default for RepeatOffenderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            multiplier: default_repeat_multiplier(),
+            max_ban_secs: default_repeat_max_ban_secs(),
+            history_days: default_repeat_history_days(),
+        }
+    }
+}
+
 /// process and feed its JSON stdout events into the daemon's event pipeline
 /// (database, D-Bus, SIEM, optional bans) instead of losing them on stdout.
 #[derive(Debug, Clone, Serialize, Deserialize)]

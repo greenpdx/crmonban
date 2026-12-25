@@ -381,6 +381,39 @@ impl Crmonban {
             return Ok(BanOutcome::Whitelisted);
         }
 
+        // Repeat-offender escalation: a NEW ban episode for an IP whose last
+        // episode started within the history window gets base ×
+        // multiplier^(prior episodes), capped. A re-ban while a ban is still
+        // active is the same incident seen by another detector and never
+        // escalates — add_ban will not count it as a new episode either.
+        let mut reason = reason;
+        let mut duration_secs = duration_secs;
+        let ro = &self.config.repeat_offender;
+        if ro.enabled {
+            if let (Some(base), Ok(Some((prior, last_start, active)))) =
+                (duration_secs, self.db.ban_history(&ip))
+            {
+                let in_window =
+                    Utc::now() - last_start <= chrono::Duration::days(i64::from(ro.history_days));
+                if !active && in_window && prior >= 1 {
+                    let scaled =
+                        escalated_duration(base, prior, ro.multiplier, ro.max_ban_secs);
+                    if scaled > base {
+                        info!(
+                            "Repeat offender {}: offense #{} within {} days, ban {}s -> {}s",
+                            ip,
+                            prior + 1,
+                            ro.history_days,
+                            base,
+                            scaled
+                        );
+                    }
+                    reason = format!("{} [offense #{}]", reason, prior + 1);
+                    duration_secs = Some(scaled);
+                }
+            }
+        }
+
         let source_str = format!("{:?}", source);
 
         // OBSERVE-ONLY (general.enforce = false): record exactly what we WOULD
@@ -594,13 +627,15 @@ impl Crmonban {
         Ok(count)
     }
 
-    /// Flush all bans (dangerous!)
+    /// Flush all bans (dangerous!). Also erases the repeat-offender history:
+    /// flush is the explicit start-from-zero command.
     pub fn flush_all(&self) -> Result<()> {
         self.firewall.flush()?;
 
         for ban in self.db.get_active_bans()? {
             self.db.remove_ban(&ban.ip)?;
         }
+        self.db.clear_ban_history()?;
 
         info!("Flushed all bans");
         Ok(())
@@ -609,6 +644,47 @@ impl Crmonban {
     /// Get configuration reference
     pub fn config(&self) -> &Config {
         &self.config
+    }
+}
+
+/// base × multiplier^(prior episodes), saturating, capped at max_ban_secs.
+/// prior = 1 means this is the offender's second episode.
+fn escalated_duration(base: i64, prior: u32, multiplier: u32, max_ban_secs: i64) -> i64 {
+    let cap = max_ban_secs.max(base);
+    let mult = i64::from(multiplier.max(1));
+    let mut d = base.max(1);
+    for _ in 0..prior {
+        d = d.saturating_mul(mult);
+        if d >= cap {
+            return cap;
+        }
+    }
+    d.min(cap)
+}
+
+#[cfg(test)]
+mod escalation_tests {
+    use super::escalated_duration;
+
+    #[test]
+    fn test_escalated_duration() {
+        const DAY30: i64 = 2_592_000;
+        // Second offense: 1h -> 8h.
+        assert_eq!(escalated_duration(3600, 1, 8, DAY30), 28_800);
+        // Third: 2.7 days.
+        assert_eq!(escalated_duration(3600, 2, 8, DAY30), 230_400);
+        // Fourth: 21.3 days.
+        assert_eq!(escalated_duration(3600, 3, 8, DAY30), 1_843_200);
+        // Fifth and beyond: capped at 30 days.
+        assert_eq!(escalated_duration(3600, 4, 8, DAY30), DAY30);
+        assert_eq!(escalated_duration(3600, 40, 8, DAY30), DAY30);
+        // Multiplier 1 (and a bogus 0) never escalate.
+        assert_eq!(escalated_duration(3600, 5, 1, DAY30), 3600);
+        assert_eq!(escalated_duration(3600, 5, 0, DAY30), 3600);
+        // A base already over the cap is kept, not shortened.
+        assert_eq!(escalated_duration(DAY30 * 2, 1, 8, DAY30), DAY30 * 2);
+        // Overflow-safe: huge exponent saturates to the cap.
+        assert_eq!(escalated_duration(i64::MAX / 2, 3, u32::MAX, i64::MAX), i64::MAX);
     }
 }
 
