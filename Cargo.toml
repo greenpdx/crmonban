@@ -162,6 +162,10 @@ name = "crmonban"
 path = "src/main.rs"
 
 [[bin]]
+name = "crmonban-display"
+path = "src/bin/crmonban_display.rs"
+
+[[bin]]
 name = "pcap_replay"
 path = "src/bin/pcap_replay.rs"
 
