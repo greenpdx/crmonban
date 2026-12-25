@@ -64,7 +64,8 @@ pub use analyzer::{FeedbackAnalyzer, FeedbackConfig, FeedbackReport, FeedbackSum
 pub use adjuster::{ParameterAdjuster, AdjusterConfig, AdjustmentStrategy, ConfigChange, AdjustmentDirection};
 pub use daemon::{FeedbackDaemon, DaemonConfig, DaemonConfigBuilder, ChangeRecord};
 
-// Re-export ML online learning types for integration
+// Re-export ML online learning types for integration (only when ML is built).
+#[cfg(feature = "ml-detection")]
 pub use crate::ml::online::{
     FeedbackEvent as MLFeedbackEvent,
     FeedbackSender as MLFeedbackSender,

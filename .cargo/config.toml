@@ -1,0 +1,30 @@
+# Cross-compilation linkers for monban-lite on embedded targets.
+#
+# These entries apply ONLY when you build for one of the listed --target triples
+# (native `cargo build` is unaffected). Each needs the matching GCC cross
+# toolchain installed, plus the target's C libraries in the sysroot — monban
+# links libpcap and libnetfilter_queue, and bundles SQLite (compiled from source,
+# so it needs only the cross C compiler, no target package).
+#
+#   Debian/Ubuntu host, aarch64 example:
+#     sudo apt install gcc-aarch64-linux-gnu \
+#         libpcap0.8-dev:arm64 libnetfilter-queue-dev:arm64   # via dpkg --add-architecture arm64
+#     rustup target add aarch64-unknown-linux-gnu
+#     cargo build --release --no-default-features --features lite \
+#         --bin crmonban --target aarch64-unknown-linux-gnu
+#
+# For a fully static, sysroot-free build, prefer the `cross` tool (Docker-based,
+# bundles the toolchain): see docs/embedded-lite.md. musl static targets are
+# best built that way rather than with the linkers below.
+
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+
+[target.armv7-unknown-linux-gnueabihf]
+linker = "arm-linux-gnueabihf-gcc"
+
+[target.arm-unknown-linux-gnueabihf]
+linker = "arm-linux-gnueabihf-gcc"
+
+[target.mips-unknown-linux-gnu]
+linker = "mips-linux-gnu-gcc"
