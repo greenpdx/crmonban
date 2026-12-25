@@ -847,6 +847,9 @@ impl SignatureEngine {
                 Some(m) => m,
                 None => continue,
             };
+            if !self.check_byte_ops_direct(rule, payload, &content_matches) {
+                continue;
+            }
             if !self.match_pcre_direct(rule, payload, proto_ctx) {
                 continue;
             }
@@ -1410,6 +1413,204 @@ impl SignatureEngine {
         }
 
         Some(matches)
+    }
+
+    /// Evaluate the payload byte/size options: dsize, byte_test, byte_jump,
+    /// isdataat. These parsed into the AST but were never evaluated, so a rule
+    /// whose real constraint lives in them degraded to always-true once its
+    /// other gates passed — ET SCADA sid 2008542 (dsize:4 + byte_test:4,>,399,0,
+    /// no content) matched arbitrary established TCP traffic. Options are walked
+    /// in rule order with a cursor, as Suricata does: each content match
+    /// advances the cursor (positions precomputed by match_contents_direct),
+    /// relative ops anchor on it, byte_jump moves it. Any out-of-bounds read or
+    /// unparseable string number makes the rule NOT match — a parsed-but-
+    /// unevaluatable constraint must never alert.
+    fn check_byte_ops_direct(
+        &self,
+        rule: &Rule,
+        payload: &[u8],
+        content_matches: &[(usize, usize)],
+    ) -> bool {
+        // Cheap bail-out: most rules have none of these options.
+        if !rule.options.iter().any(|o| {
+            matches!(
+                o,
+                RuleOption::Dsize(_)
+                    | RuleOption::ByteTest(_)
+                    | RuleOption::ByteJump { .. }
+                    | RuleOption::IsDataAt { .. }
+            )
+        }) {
+            return true;
+        }
+
+        let mut anchor: usize = 0;
+        let mut contents = content_matches.iter();
+        for opt in &rule.options {
+            match opt {
+                RuleOption::Content(cm) => {
+                    // Positions were recorded for non-negated contents only.
+                    if !cm.negated {
+                        if let Some((_, end)) = contents.next() {
+                            anchor = *end;
+                        }
+                    }
+                }
+                RuleOption::Dsize(sm) => {
+                    let len = payload.len() as u32;
+                    let ok = match sm.operator {
+                        CompareOp::Equal => len == sm.value,
+                        CompareOp::NotEqual => len != sm.value,
+                        CompareOp::LessThan => len < sm.value,
+                        CompareOp::GreaterThan => len > sm.value,
+                        CompareOp::LessOrEqual => len <= sm.value,
+                        CompareOp::GreaterOrEqual => len >= sm.value,
+                        // dsize:a<>b is exclusive on both ends
+                        CompareOp::Range => {
+                            sm.value2.map_or(false, |hi| len > sm.value && len < hi)
+                        }
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                RuleOption::IsDataAt {
+                    position,
+                    relative,
+                    negated,
+                } => {
+                    let base = if *relative { anchor } else { 0 };
+                    let has_data = base
+                        .checked_add(*position as usize)
+                        .map_or(false, |p| p < payload.len());
+                    if has_data == *negated {
+                        return false;
+                    }
+                }
+                RuleOption::ByteTest(bt) => {
+                    let value = match Self::read_byte_value(
+                        payload,
+                        anchor,
+                        bt.offset,
+                        bt.relative,
+                        bt.num_bytes,
+                        bt.endian,
+                        bt.string,
+                        bt.base,
+                    ) {
+                        Some((v, _)) => v,
+                        None => return false,
+                    };
+                    let ok = match bt.operator {
+                        ByteTestOp::Equal => value == bt.value,
+                        ByteTestOp::NotEqual => value != bt.value,
+                        ByteTestOp::LessThan => value < bt.value,
+                        ByteTestOp::GreaterThan => value > bt.value,
+                        ByteTestOp::LessOrEqual => value <= bt.value,
+                        ByteTestOp::GreaterOrEqual => value >= bt.value,
+                        ByteTestOp::BitwiseAnd => (value & bt.value) != 0,
+                        ByteTestOp::BitwiseOr => (value | bt.value) != 0,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+                RuleOption::ByteJump {
+                    num_bytes,
+                    offset,
+                    relative,
+                    multiplier,
+                    post_offset,
+                    endian,
+                    string,
+                    base,
+                    from_beginning,
+                    from_end: _,
+                    align,
+                } => {
+                    let (value, read_end) = match Self::read_byte_value(
+                        payload,
+                        anchor,
+                        *offset,
+                        *relative,
+                        *num_bytes,
+                        *endian,
+                        *string,
+                        *base,
+                    ) {
+                        Some(r) => r,
+                        None => return false,
+                    };
+                    let mut jump = (value as i64) * i64::from(multiplier.unwrap_or(1));
+                    if *align {
+                        jump = (jump + 3) & !3;
+                    }
+                    let from = if *from_beginning { 0 } else { read_end as i64 };
+                    let target = from + jump + i64::from(post_offset.unwrap_or(0));
+                    if target < 0 || target as usize > payload.len() {
+                        return false;
+                    }
+                    anchor = target as usize;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Read a byte_test/byte_jump operand from the payload. Returns the value
+    /// and the position just past the bytes read, or None when the read falls
+    /// outside the payload or a string-mode number does not parse.
+    #[allow(clippy::too_many_arguments)]
+    fn read_byte_value(
+        payload: &[u8],
+        anchor: usize,
+        offset: i32,
+        relative: bool,
+        num_bytes: u8,
+        endian: Endian,
+        string: bool,
+        base: Base,
+    ) -> Option<(u64, usize)> {
+        let base_pos = if relative { anchor as i64 } else { 0 };
+        let start = base_pos + i64::from(offset);
+        if start < 0 {
+            return None;
+        }
+        let start = start as usize;
+        let n = num_bytes as usize;
+        if n == 0 || n > 10 || start.checked_add(n)? > payload.len() {
+            return None;
+        }
+        let bytes = &payload[start..start + n];
+        let value = if string {
+            let s = std::str::from_utf8(bytes).ok()?.trim();
+            let radix = match base {
+                Base::Dec => 10,
+                Base::Hex => 16,
+                Base::Oct => 8,
+            };
+            u64::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), radix).ok()?
+        } else {
+            if n > 8 {
+                return None;
+            }
+            let mut v: u64 = 0;
+            match endian {
+                Endian::Big => {
+                    for b in bytes {
+                        v = (v << 8) | u64::from(*b);
+                    }
+                }
+                Endian::Little => {
+                    for b in bytes.iter().rev() {
+                        v = (v << 8) | u64::from(*b);
+                    }
+                }
+            }
+            v
+        };
+        Some((value, start + n))
     }
 
     /// Select buffer for content matching (direct version using ProtocolContext)
@@ -2281,6 +2482,107 @@ mod tests {
         let pkt2 = make_tcp_packet("10.0.0.1", "192.168.1.1", 12345, 22, b"test data");
         let matches = engine.match_packet(&pkt2, &proto_ctx, &flow_state);
         assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn test_dsize_and_byte_test_are_enforced() {
+        // ET SCADA sid 2008542 shape: no content at all — dsize:4 and
+        // byte_test:4,>,399,0 are the rule's ONLY payload constraints. They
+        // were parsed but never evaluated, so the rule matched any traffic
+        // that passed its other gates.
+        let mut engine = SignatureEngine::new(SignatureConfig::default());
+        let mut rule = make_rule(6010, Protocol::Tcp, None, "CitectSCADA shape");
+        rule.dst_port = PortSpec::Single(20222);
+        rule.options.push(RuleOption::Dsize(SizeMatch {
+            operator: CompareOp::Equal,
+            value: 4,
+            value2: None,
+        }));
+        rule.options.push(RuleOption::ByteTest(ByteTest {
+            num_bytes: 4,
+            operator: ByteTestOp::GreaterThan,
+            value: 399,
+            offset: 0,
+            relative: false,
+            endian: Endian::Big,
+            string: false,
+            base: Base::Dec,
+        }));
+        engine.add_rule(rule);
+        engine.rebuild_prefilter();
+
+        let proto_ctx = ProtocolContext::None;
+        let flow_state = FlowState::default();
+
+        // 4 bytes, big-endian 400 (> 399): must match.
+        let hit = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000, 20222, &[0, 0, 1, 144]);
+        assert_eq!(engine.match_packet(&hit, &proto_ctx, &flow_state).len(), 1);
+
+        // 4 bytes, value 399: byte_test fails.
+        let low = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000, 20222, &[0, 0, 1, 143]);
+        assert!(engine.match_packet(&low, &proto_ctx, &flow_state).is_empty());
+
+        // Wrong size: dsize fails (this is ordinary HTTP-sized traffic).
+        let big = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000, 20222, b"GET / HTTP/1.1\r\n");
+        assert!(engine.match_packet(&big, &proto_ctx, &flow_state).is_empty());
+
+        // Too short for the read: never matches, never panics.
+        let tiny = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000, 20222, &[1, 2]);
+        assert!(engine.match_packet(&tiny, &proto_ctx, &flow_state).is_empty());
+    }
+
+    #[test]
+    fn test_byte_test_relative_to_content() {
+        let mut engine = SignatureEngine::new(SignatureConfig::default());
+        let mut rule = make_rule(6011, Protocol::Tcp, Some(b"LEN:"), "relative byte_test");
+        rule.options.push(RuleOption::ByteTest(ByteTest {
+            num_bytes: 2,
+            operator: ByteTestOp::Equal,
+            value: 0x0102,
+            offset: 0,
+            relative: true,
+            endian: Endian::Big,
+            string: false,
+            base: Base::Dec,
+        }));
+        engine.add_rule(rule);
+        engine.rebuild_prefilter();
+
+        let proto_ctx = ProtocolContext::None;
+        let flow_state = FlowState::default();
+
+        // Two bytes right after "LEN:" are 0x01 0x02: match.
+        let hit = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000, 80, b"xxLEN:\x01\x02rest");
+        assert_eq!(engine.match_packet(&hit, &proto_ctx, &flow_state).len(), 1);
+
+        // Different bytes after the anchor: no match.
+        let miss = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000, 80, b"xxLEN:\x02\x01rest");
+        assert!(engine.match_packet(&miss, &proto_ctx, &flow_state).is_empty());
+    }
+
+    #[test]
+    fn test_isdataat_negated() {
+        // "content, then nothing further": isdataat:!2,relative
+        let mut engine = SignatureEngine::new(SignatureConfig::default());
+        let mut rule = make_rule(6012, Protocol::Tcp, Some(b"END"), "isdataat negated");
+        rule.options.push(RuleOption::IsDataAt {
+            position: 2,
+            relative: true,
+            negated: true,
+        });
+        engine.add_rule(rule);
+        engine.rebuild_prefilter();
+
+        let proto_ctx = ProtocolContext::None;
+        let flow_state = FlowState::default();
+
+        // Less than 3 bytes after "END": match.
+        let hit = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000, 80, b"dataEND\x00");
+        assert_eq!(engine.match_packet(&hit, &proto_ctx, &flow_state).len(), 1);
+
+        // Plenty of data after "END": the negated isdataat fails the rule.
+        let miss = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000, 80, b"dataENDmoredatahere");
+        assert!(engine.match_packet(&miss, &proto_ctx, &flow_state).is_empty());
     }
 
     #[test]
