@@ -325,10 +325,15 @@ fn load_signature_engine(configured: Option<&std::path::Path>) -> Option<Signatu
 
     for dir in candidates {
         if dir.exists() {
-            if let Some(mut engine) = SignatureEngine::load_from_dir(&dir) {
-                // L2/L3 addressing is filtered upstream in the pipeline; the
-                // signature stage matches content/protocol/flow only.
-                engine.set_match_addresses(false);
+            if let Some(engine) = SignatureEngine::load_from_dir(&dir) {
+                // Address/port matching stays ON (the SignatureConfig default).
+                // It was once disabled here as "filtered upstream", but for
+                // IP-reputation rules (Spamhaus DROP, ET COMPROMISED, CINS) the
+                // address list IS the whole signature, and port-scoped rules
+                // (e.g. "-> $HOME_NET 20222") have no other gate: with the check
+                // off, ~440 net-list rules matched every lab packet once each.
+                // HOME_NET/EXTERNAL_NET default to "any", so direction variables
+                // cost nothing while literal CIDR lists and ports stay enforced.
                 return Some(engine);
             }
         }

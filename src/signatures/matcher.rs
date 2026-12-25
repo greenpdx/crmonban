@@ -2284,6 +2284,45 @@ mod tests {
     }
 
     #[test]
+    fn test_ip_list_rule_is_enforced_without_content() {
+        // The Spamhaus/CINS/COMPROMISED shape: "alert ip [list] any -> any any"
+        // with no content option at all — the address list IS the entire
+        // signature. Address matching must therefore stay on in every
+        // deployment: the engine pipeline once disabled it as "redundant", and
+        // ~440 such reputation rules then matched every packet on the wire.
+        let mut engine = SignatureEngine::new(SignatureConfig::default());
+        let mut rule = make_rule(6003, Protocol::Tcp, None, "reputation list");
+        rule.src_ip = IpSpec::List(vec![
+            IpSpec::Cidr("203.0.113.0".parse().unwrap(), 24),
+            IpSpec::Cidr("198.51.100.0".parse().unwrap(), 24),
+        ]);
+        engine.add_rule(rule);
+        engine.rebuild_prefilter();
+
+        let proto_ctx = ProtocolContext::None;
+        let flow_state = FlowState::default();
+
+        // Listed source: match.
+        let bad = make_tcp_packet("203.0.113.7", "10.0.0.2", 40000, 443, b"");
+        assert_eq!(engine.match_packet(&bad, &proto_ctx, &flow_state).len(), 1);
+
+        // Unlisted source: no match.
+        let ok = make_tcp_packet("198.18.66.10", "10.0.0.2", 40000, 443, b"");
+        assert!(engine.match_packet(&ok, &proto_ctx, &flow_state).is_empty());
+    }
+
+    #[test]
+    fn test_ipv4_list_never_matches_ipv6_source() {
+        // An IPv6 source (fe80::... RAs in the lab) matched IPv4 reputation
+        // lists while address matching was skipped; with it on, a family
+        // mismatch must never match.
+        let engine = SignatureEngine::new(SignatureConfig::default());
+        let spec = IpSpec::List(vec![IpSpec::Cidr("203.0.113.0".parse().unwrap(), 24)]);
+        let v6: IpAddr = "fe80::1266:6aff:fe06:ee91".parse().unwrap();
+        assert!(!engine.ip_matches(&spec, Some(v6)));
+    }
+
+    #[test]
     fn test_match_packet_empty_payload() {
         let mut engine = SignatureEngine::new(SignatureConfig::default());
 
