@@ -1147,7 +1147,24 @@ impl Firewall {
         // Scan detection works off the single rate-limited new-connection rule below:
         // it logs each new connection's dest port, and the monitor bans an IP that
         // touches more than `threshold` distinct ports within the window.
-        self.add_generic_port_log_rule(batch, config);
+        self.add_generic_port_log_rule(batch, config, "portscan_detect");
+
+        // Gateway mode: a scan THROUGH the box takes the forward path and never
+        // traverses an input-hook chain, so the log-based detector only ever saw
+        // scans aimed at the gateway itself. Mirror the chain on the forward hook.
+        batch.add(NfListObject::Chain(Chain {
+            family: NfFamily::INet,
+            table: Cow::Owned(self.config.table_name.clone()),
+            name: Cow::Borrowed("portscan_detect_forward"),
+            newname: None,
+            handle: None,
+            _type: Some(NfChainType::Filter),
+            hook: Some(NfHook::Forward),
+            prio: Some(self.config.priority + 10),
+            dev: None,
+            policy: Some(NfChainPolicy::Accept),
+        }));
+        self.add_generic_port_log_rule(batch, config, "portscan_detect_forward");
 
         info!("Port scan detection rules added");
     }
@@ -1292,13 +1309,18 @@ impl Firewall {
     }
 
     /// Add generic port logging rule for tracking
-    fn add_generic_port_log_rule(&self, batch: &mut Batch, config: &PortScanConfig) {
+    fn add_generic_port_log_rule(
+        &self,
+        batch: &mut Batch,
+        config: &PortScanConfig,
+        chain: &'static str,
+    ) {
         // This logs all new connections for port tracking
         // The log prefix allows the port_scan_monitor to parse and track
         batch.add(NfListObject::Rule(Rule {
             family: NfFamily::INet,
             table: Cow::Owned(self.config.table_name.clone()),
-            chain: Cow::Borrowed("portscan_detect"),
+            chain: Cow::Borrowed(chain),
             handle: None,
             index: None,
             comment: Some(Cow::Borrowed("Log new connections for port scan tracking")),

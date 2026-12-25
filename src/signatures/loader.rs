@@ -161,6 +161,15 @@ impl RuleLoader {
     /// Check if a rule should be included based on layer/classtype filters
     /// Returns true if rule should be loaded, false if it should be skipped
     fn should_include_rule(&self, rule: &Rule) -> bool {
+        // ET publishes retired/deleted rules for reference only: they are no
+        // longer maintained and some match broadly (sid 2013506 "ET RETIRED
+        // W32/Badlib" fired on every packet toward certain dst nets, ~4000
+        // events per port scan). Never load them.
+        let msg = rule.msg.trim_start_matches(['"', ' ']);
+        if msg.starts_with("ET RETIRED") || msg.starts_with("ET DELETED") {
+            return false;
+        }
+
         // Check protocol exclusions
         if !self.config.excluded_protocols.is_empty() {
             let proto_str = rule.protocol.to_string();
