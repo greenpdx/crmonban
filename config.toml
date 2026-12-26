@@ -824,3 +824,22 @@ port = 3001
 
 # Unix socket path for IPC
 socket_path = "/run/crmonban/events.sock"
+
+# --- Dashboard security (all OFF by default) -------------------------------
+# The dashboard ships as plain, unauthenticated HTTP on loopback. The options
+# below add HTTPS and a shared-secret token WITHOUT turning them on; uncomment
+# and fill them in when you are ready to expose the dashboard.
+
+# Bind address. Loopback by default. Reach it from another host only behind a
+# firewall/reverse proxy, or with https_enabled + auth_enabled set below.
+# bind = "127.0.0.1"
+
+# Serve the dashboard over HTTPS (needs https_cert and https_key).
+# https_enabled = false
+# https_cert = "/etc/crmonban/dashboard.crt"
+# https_key  = "/etc/crmonban/dashboard.key"
+
+# Require a token on every request. Sent as an HTTP `Bearer` credential, or as
+# the password of the browser's Basic-auth prompt (any username).
+# auth_enabled = false
+# auth_token   = "change-me-to-a-long-random-secret"

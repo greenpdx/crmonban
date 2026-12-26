@@ -18,6 +18,14 @@ pub struct DisplayProcess {
     db_path: PathBuf,
     /// HTTP port for the dashboard
     http_port: u16,
+    /// Dashboard bind address (loopback by default)
+    bind: String,
+    /// Optional HTTPS server-certificate path (enables TLS with tls_key)
+    tls_cert: Option<String>,
+    /// Optional HTTPS server private-key path
+    tls_key: Option<String>,
+    /// Optional dashboard auth token (Bearer or Basic password)
+    auth_token: Option<String>,
     /// Child process handle
     child: Option<Child>,
 }
@@ -35,8 +43,29 @@ impl DisplayProcess {
             socket_path,
             db_path,
             http_port,
+            bind: "127.0.0.1".to_string(),
+            tls_cert: None,
+            tls_key: None,
+            auth_token: None,
             child: None,
         }
+    }
+
+    /// Set the dashboard's bind address and optional security (TLS + token).
+    /// Defaults are a loopback, no-TLS, no-auth dev server; pass `None` for a
+    /// part to leave it disabled. TLS needs both `tls_cert` and `tls_key`.
+    pub fn with_security(
+        mut self,
+        bind: String,
+        tls_cert: Option<String>,
+        tls_key: Option<String>,
+        auth_token: Option<String>,
+    ) -> Self {
+        self.bind = bind;
+        self.tls_cert = tls_cert;
+        self.tls_key = tls_key;
+        self.auth_token = auth_token;
+        self
     }
 
     /// Find the display binary in common locations
@@ -78,11 +107,24 @@ impl DisplayProcess {
 
         info!("Spawning display server: {:?}", self.binary_path);
 
-        let child = Command::new(&self.binary_path)
+        let mut command = Command::new(&self.binary_path);
+        command
             .env("CRMONBAN_SOCKET", &self.socket_path)
             .env("CRMONBAN_DB", &self.db_path)
             .env("CRMONBAN_PORT", self.http_port.to_string())
-            .env("RUST_LOG", "info")
+            .env("CRMONBAN_BIND", &self.bind)
+            .env("RUST_LOG", "info");
+        // TLS activates only when both halves are present; the display binary
+        // itself fails closed if only one arrives.
+        if let (Some(cert), Some(key)) = (&self.tls_cert, &self.tls_key) {
+            command
+                .env("CRMONBAN_TLS_CERT", cert)
+                .env("CRMONBAN_TLS_KEY", key);
+        }
+        if let Some(token) = &self.auth_token {
+            command.env("CRMONBAN_AUTH_TOKEN", token);
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())

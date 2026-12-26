@@ -783,6 +783,24 @@ impl Daemon {
                         socket_path.clone(),
                         PathBuf::from(&db_path),
                         display_config.port,
+                    )
+                    .with_security(
+                        display_config.bind.clone(),
+                        if display_config.https_enabled {
+                            display_config.https_cert.clone()
+                        } else {
+                            None
+                        },
+                        if display_config.https_enabled {
+                            display_config.https_key.clone()
+                        } else {
+                            None
+                        },
+                        if display_config.auth_enabled {
+                            display_config.auth_token.clone()
+                        } else {
+                            None
+                        },
                     );
 
                     match display_proc.spawn().await {
