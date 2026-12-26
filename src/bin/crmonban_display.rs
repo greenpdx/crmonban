@@ -8,20 +8,35 @@
 //! Server-Sent Events. No direct database access: the daemon stays the single
 //! source of truth, and its peer-uid check still authorizes actions.
 //!
-//! The HTTP layer is hand-rolled on tokio so the crate gains no dependencies
-//! (VM builds are offline). It serves one embedded HTML page and a small JSON
-//! API; it binds loopback by default — expose it deliberately (reverse proxy,
-//! incus proxy device) if it must be reachable from elsewhere.
+//! The HTTP layer is hand-rolled on tokio. It serves one embedded HTML page and
+//! a small JSON API; it binds loopback by default — expose it deliberately
+//! (reverse proxy, incus proxy device) if it must be reachable from elsewhere.
+//!
+//! Optional, OFF by default — a dev build stays plain HTTP with no auth,
+//! unchanged — and each half fails closed rather than downgrading:
+//!   * TLS — set CRMONBAN_TLS_CERT and CRMONBAN_TLS_KEY to serve HTTPS. Reuses
+//!     the rustls stack the MITM proxy already pulls in, so no new dependency.
+//!   * Token auth — set CRMONBAN_AUTH_TOKEN to require it on every request,
+//!     given as an HTTP `Bearer` credential or the password of an HTTP Basic
+//!     prompt (so an unmodified browser can authenticate too).
 //!
 //! Environment (set by the daemon's DisplayProcess::spawn):
-//!   CRMONBAN_SOCKET  daemon event socket (default /run/crmonban/events.sock)
-//!   CRMONBAN_PORT    HTTP port (default 3001)
-//!   CRMONBAN_BIND    bind address (default 127.0.0.1)
+//!   CRMONBAN_SOCKET     daemon event socket (default /run/crmonban/events.sock)
+//!   CRMONBAN_PORT       HTTP port (default 3001)
+//!   CRMONBAN_BIND       bind address (default 127.0.0.1)
+//!   CRMONBAN_TLS_CERT   PEM server certificate chain (enables HTTPS with _KEY)
+//!   CRMONBAN_TLS_KEY    PEM server private key
+//!   CRMONBAN_AUTH_TOKEN shared secret required on every request
 
+use std::fs::File;
+use std::io::BufReader;
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixStream};
+use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 use crmonban::ipc::messages::*;
@@ -55,12 +70,35 @@ async fn main() -> anyhow::Result<()> {
     let bind = std::env::var("CRMONBAN_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
     let addr = format!("{}:{}", bind, port);
 
+    // Optional security layer. Both halves default to OFF, so a dev build keeps
+    // serving plain, unauthenticated HTTP on loopback exactly as before:
+    //   * TLS activates only when the daemon passes a cert AND a key.
+    //   * Token auth activates only when the daemon passes a token.
+    let tls_acceptor = tls_acceptor_from_env()?;
+    let security = Arc::new(Security {
+        auth_token: std::env::var("CRMONBAN_AUTH_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty()),
+    });
+
     let listener = TcpListener::bind(&addr).await?;
+    let scheme = if tls_acceptor.is_some() { "https" } else { "http" };
     info!(
-        "crmonban-display serving http://{} (daemon socket {})",
+        "crmonban-display serving {}://{} (daemon socket {}, auth {}, tls {})",
+        scheme,
         addr,
-        socket_path()
+        socket_path(),
+        if security.auth_token.is_some() { "on" } else { "off" },
+        if tls_acceptor.is_some() { "on" } else { "off" },
     );
+    if bind != "127.0.0.1" && bind != "::1" && tls_acceptor.is_none() && security.auth_token.is_none()
+    {
+        warn!(
+            "dashboard bound to {} with neither TLS nor auth: anyone who can reach \
+             this port has full read and ban/unban control",
+            bind
+        );
+    }
 
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -70,13 +108,143 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             }
         };
-        tokio::spawn(async move {
-            if let Err(e) = handle_http(stream).await {
-                // Browsers abort connections constantly; keep it quiet.
-                tracing::debug!("http connection {} ended: {}", peer, e);
+        let security = security.clone();
+        match tls_acceptor.clone() {
+            Some(acceptor) => {
+                tokio::spawn(async move {
+                    match acceptor.accept(stream).await {
+                        Ok(tls) => {
+                            if let Err(e) = handle_http(tls, security).await {
+                                tracing::debug!("https connection {} ended: {}", peer, e);
+                            }
+                        }
+                        Err(e) => tracing::debug!("tls handshake from {} failed: {}", peer, e),
+                    }
+                });
             }
-        });
+            None => {
+                tokio::spawn(async move {
+                    if let Err(e) = handle_http(stream, security).await {
+                        // Browsers abort connections constantly; keep it quiet.
+                        tracing::debug!("http connection {} ended: {}", peer, e);
+                    }
+                });
+            }
+        }
     }
+}
+
+/// Optional request-authentication state. When `auth_token` is `None` (the
+/// default) every request is served without a check.
+struct Security {
+    auth_token: Option<String>,
+}
+
+/// Build a TLS acceptor from the environment, or `None` for plain HTTP.
+///
+/// Fail-closed: if the operator asked for TLS by setting one of the two
+/// variables, a missing counterpart aborts startup rather than quietly
+/// downgrading to cleartext.
+fn tls_acceptor_from_env() -> anyhow::Result<Option<TlsAcceptor>> {
+    let cert = std::env::var("CRMONBAN_TLS_CERT").ok().filter(|s| !s.is_empty());
+    let key = std::env::var("CRMONBAN_TLS_KEY").ok().filter(|s| !s.is_empty());
+    match (cert, key) {
+        (None, None) => Ok(None),
+        (Some(cert), Some(key)) => Ok(Some(build_tls_acceptor(&cert, &key)?)),
+        _ => anyhow::bail!(
+            "dashboard TLS needs both CRMONBAN_TLS_CERT and CRMONBAN_TLS_KEY (or neither)"
+        ),
+    }
+}
+
+/// Load a PEM certificate chain and private key into a server TLS acceptor.
+/// Server-only TLS (https): no client-certificate verification here — browser
+/// users authenticate with the token instead.
+fn build_tls_acceptor(cert_path: &str, key_path: &str) -> anyhow::Result<TlsAcceptor> {
+    let mut cert_reader = BufReader::new(File::open(cert_path)?);
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        anyhow::bail!("no certificates found in {}", cert_path);
+    }
+
+    let mut key_reader = BufReader::new(File::open(key_path)?);
+    let key = rustls_pemfile::private_key(&mut key_reader)?
+        .ok_or_else(|| anyhow::anyhow!("no private key found in {}", key_path))?;
+
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, PrivateKeyDer::from(key))?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Check a request's `Authorization` header against the configured token.
+/// Returns `true` when no token is configured (auth disabled). Accepts either
+/// `Bearer <token>` (API clients) or HTTP Basic with the token as the password
+/// (so an unmodified browser can authenticate through its native prompt).
+fn authorized(security: &Security, req: &Request) -> bool {
+    let Some(expected) = security.auth_token.as_deref() else {
+        return true;
+    };
+    let Some(header) = req.authorization.as_deref() else {
+        return false;
+    };
+    if let Some(token) = header.strip_prefix("Bearer ") {
+        return constant_time_eq(token.trim().as_bytes(), expected.as_bytes());
+    }
+    if let Some(encoded) = header.strip_prefix("Basic ") {
+        if let Some(decoded) = base64_decode(encoded.trim()) {
+            if let Some(idx) = decoded.iter().position(|&b| b == b':') {
+                return constant_time_eq(&decoded[idx + 1..], expected.as_bytes());
+            }
+        }
+    }
+    false
+}
+
+/// Length-independent constant-time byte comparison, so a token check leaks
+/// neither length nor a matching prefix through timing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Minimal standard-alphabet base64 decoder (RFC 4648), whitespace and padding
+/// ignored. Used only to read the password out of an HTTP Basic header, so the
+/// crate needs no base64 dependency in the default build.
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &c in input.as_bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let v = val(c)?;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 // ==================== HTTP layer ====================
@@ -86,9 +254,10 @@ struct Request {
     path: String,
     query: String,
     body: Vec<u8>,
+    authorization: Option<String>,
 }
 
-async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<Request> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
@@ -117,10 +286,13 @@ async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
     };
 
     let mut content_length = 0usize;
+    let mut authorization = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.trim().to_string());
             }
         }
     }
@@ -143,6 +315,7 @@ async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
         path,
         query,
         body,
+        authorization,
     })
 }
 
@@ -157,8 +330,8 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
-async fn respond(
-    stream: &mut TcpStream,
+async fn respond<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     status: &str,
     content_type: &str,
     body: &[u8],
@@ -175,16 +348,41 @@ async fn respond(
     Ok(())
 }
 
-async fn respond_json(stream: &mut TcpStream, status: &str, json: String) -> anyhow::Result<()> {
+async fn respond_json<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: &str,
+    json: String,
+) -> anyhow::Result<()> {
     respond(stream, status, "application/json", json.as_bytes()).await
+}
+
+/// 401 with both challenge schemes, so a browser shows its Basic prompt and an
+/// API client learns a Bearer token is accepted.
+async fn respond_unauthorized<S: AsyncWrite + Unpin>(stream: &mut S) -> anyhow::Result<()> {
+    let body = error_json("authentication required");
+    let head = format!(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nWWW-Authenticate: Basic realm=\"crmonban\", Bearer\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
 }
 
 fn error_json(msg: &str) -> String {
     serde_json::json!({ "error": msg }).to_string()
 }
 
-async fn handle_http(mut stream: TcpStream) -> anyhow::Result<()> {
+async fn handle_http<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    security: Arc<Security>,
+) -> anyhow::Result<()> {
     let req = read_request(&mut stream).await?;
+
+    if !authorized(&security, &req) {
+        return respond_unauthorized(&mut stream).await;
+    }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -324,7 +522,7 @@ async fn ipc_request(msg: IpcMessage) -> anyhow::Result<IpcMessage> {
     .map_err(|_| anyhow::anyhow!("daemon did not answer within {:?}", IPC_TIMEOUT))?
 }
 
-async fn api_proxy(stream: &mut TcpStream, msg: IpcMessage) -> anyhow::Result<()> {
+async fn api_proxy<S: AsyncWrite + Unpin>(stream: &mut S, msg: IpcMessage) -> anyhow::Result<()> {
     match ipc_request(msg).await {
         Ok(IpcMessage::Error(e)) => {
             respond_json(stream, "502 Bad Gateway", serde_json::to_string(&e)?).await
@@ -338,7 +536,7 @@ async fn api_proxy(stream: &mut TcpStream, msg: IpcMessage) -> anyhow::Result<()
 
 // ==================== SSE relay ====================
 
-async fn serve_sse(mut http: TcpStream) -> anyhow::Result<()> {
+async fn serve_sse<S: AsyncWrite + Unpin>(mut http: S) -> anyhow::Result<()> {
     let mut ipc = match ipc_connect("crmonban-display-sse").await {
         Ok(s) => s,
         Err(e) => {

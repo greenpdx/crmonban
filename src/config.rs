@@ -805,6 +805,38 @@ pub struct DisplayConfig {
     #[serde(default = "default_true")]
     pub require_client_cert: bool,
 
+    // --- Dashboard HTTP server (the `port` above) security. All OFF by default,
+    // --- so a fresh install serves the dashboard as plain HTTP on loopback;
+    // --- turn these on deliberately once a certificate / token is in place.
+    /// Bind address for the dashboard HTTP server. Loopback by default; set to
+    /// a LAN/WAN address only behind a firewall or reverse proxy, or with
+    /// `https_enabled` + `auth_enabled` turned on.
+    #[serde(default = "default_display_bind")]
+    pub bind: String,
+
+    /// Serve the dashboard over HTTPS instead of plain HTTP. Requires
+    /// `https_cert` and `https_key`.
+    #[serde(default)]
+    pub https_enabled: bool,
+
+    /// PEM server-certificate (chain) path for the HTTPS dashboard.
+    #[serde(default)]
+    pub https_cert: Option<String>,
+
+    /// PEM private-key path for the HTTPS dashboard.
+    #[serde(default)]
+    pub https_key: Option<String>,
+
+    /// Require an auth token on every dashboard request. The token is accepted
+    /// as an HTTP `Bearer` credential or as the password of an HTTP Basic
+    /// prompt (so an unmodified browser can authenticate too).
+    #[serde(default)]
+    pub auth_enabled: bool,
+
+    /// Shared secret checked when `auth_enabled` is true.
+    #[serde(default)]
+    pub auth_token: Option<String>,
+
     /// Remote crmonban hosts to aggregate data from
     #[serde(default)]
     pub remote_hosts: Vec<RemoteHostConfig>,
@@ -844,6 +876,10 @@ fn default_tcp_bind() -> String {
     "127.0.0.1:3002".to_string()
 }
 
+fn default_display_bind() -> String {
+    "127.0.0.1".to_string()
+}
+
 impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
@@ -858,6 +894,12 @@ impl Default for DisplayConfig {
             tls_key: None,
             tls_ca: None,
             require_client_cert: true,
+            bind: default_display_bind(),
+            https_enabled: false,
+            https_cert: None,
+            https_key: None,
+            auth_enabled: false,
+            auth_token: None,
             remote_hosts: Vec::new(),
         }
     }
