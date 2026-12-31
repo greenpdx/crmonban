@@ -697,19 +697,38 @@ pub async fn start_dpi(
         return Ok(());
     }
 
-    let queue_num = config.queue_num;
+    let base_queue = config.queue_num;
     let ban_time = config.ban_time;
-    let action = config.action.clone();
 
-    let engine = Arc::new(std::sync::Mutex::new(DpiEngine::new(config)?));
+    // Fanout (plan 2.3): one listener per queue of the nft rule's
+    // `queue flags bypass to base-(base+N-1)` range, resolved by the same helper
+    // that sized the rule. Each shard owns its OWN engine: the kernel's
+    // queue-range hash (sorted address pair + protocol) keeps both directions of a
+    // connection on one queue, so shard-local conn tracking still sees whole
+    // conversations — and the listeners never serialize on a shared mutex.
+    let shards = crate::config::effective_fanout(config.queue_count, base_queue);
+    if shards > 1 {
+        info!(
+            "DPI fanout: {} listeners on NFQUEUEs {}-{}",
+            shards,
+            base_queue,
+            base_queue + shards - 1
+        );
+    }
 
-    info!("Starting DPI on NFQUEUE {}", queue_num);
+    for shard in 0..shards {
+        let queue_num = base_queue + shard;
+        let action = config.action.clone();
+        let engine = Arc::new(std::sync::Mutex::new(DpiEngine::new(config.clone())?));
+        let malware_obs_tx = malware_obs_tx.clone();
 
-    // Run NFQUEUE processing in a blocking thread
-    let engine_clone = engine.clone();
-    let event_tx_clone = event_tx.clone();
+        info!("Starting DPI on NFQUEUE {}", queue_num);
 
-    tokio::task::spawn_blocking(move || {
+        // Run NFQUEUE processing in a blocking thread
+        let engine_clone = engine.clone();
+        let event_tx_clone = event_tx.clone();
+
+        tokio::task::spawn_blocking(move || {
         let mut queue = match Queue::open() {
             Ok(q) => q,
             Err(e) => {
@@ -781,22 +800,23 @@ pub async fn start_dpi(
         }
     });
 
-    // Cleanup task
-    let engine_cleanup = engine;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
-        loop {
-            interval.tick().await;
-            match engine_cleanup.lock() {
-                Ok(mut engine) => engine.cleanup_connections(),
-                Err(poisoned) => {
-                    // Recover from poisoned mutex
-                    let mut engine = poisoned.into_inner();
-                    engine.cleanup_connections();
+        // Cleanup task (per shard: each engine tracks its own connections)
+        let engine_cleanup = engine;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                match engine_cleanup.lock() {
+                    Ok(mut engine) => engine.cleanup_connections(),
+                    Err(poisoned) => {
+                        // Recover from poisoned mutex
+                        let mut engine = poisoned.into_inner();
+                        engine.cleanup_connections();
+                    }
                 }
             }
-        }
-    });
+        });
+    }
 
     Ok(())
 }

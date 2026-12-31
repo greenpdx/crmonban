@@ -1601,9 +1601,35 @@ impl Firewall {
         // to userspace for inspection (the first-N of each flow). Comparing this to
         // the bypass counter shows the inspect-vs-fast-path split.
         dpi_expr.push(Statement::Counter(Counter::Anonymous(None)));
-        dpi_expr.push(Statement::Queue(Queue {
-            num: Expression::Number(config.queue_num as u32),
-            flags: Some(HashSet::from([QueueFlag::Bypass])),
+        // Fanout (plan 2.3): with queue_count > 1 the rule becomes
+        // `queue flags bypass to <base>-<base+N-1>` and one listener runs per
+        // queue. Given a queue RANGE, the kernel picks the queue by hashing the
+        // SORTED address pair + protocol (nf_queue.h hash_v4/v6: "packets in
+        // either direction go into same queue"), so a connection's two
+        // directions always share a shard — per-flow ordering and the two-way
+        // ban gate hold with shard-local state. The nft `fanout` FLAG is
+        // deliberately NOT set: it is NFT_QUEUE_FLAG_CPU_FANOUT — queue chosen
+        // by the CPU that processes the packet — which splits a connection's
+        // directions across shards and made every flow look one-way (verified
+        // live: with the flag, two-way exfil was "dropped, not banned").
+        // queue_count comes pre-resolved through `effective_fanout`, so
+        // base+N-1 cannot overflow u16.
+        let fanout = crate::config::effective_fanout(config.queue_count, config.queue_num);
+        dpi_expr.push(Statement::Queue(if fanout > 1 {
+            Queue {
+                num: Expression::Range(Box::new(nftables::expr::Range {
+                    range: [
+                        Expression::Number(config.queue_num as u32),
+                        Expression::Number(config.queue_num as u32 + fanout as u32 - 1),
+                    ],
+                })),
+                flags: Some(HashSet::from([QueueFlag::Bypass])),
+            }
+        } else {
+            Queue {
+                num: Expression::Number(config.queue_num as u32),
+                flags: Some(HashSet::from([QueueFlag::Bypass])),
+            }
         }));
         batch.add(NfListObject::Rule(Rule {
             family: NfFamily::INet,
@@ -1668,7 +1694,16 @@ impl Firewall {
             ]),
         }));
 
-        info!("DPI rules added for NFQUEUE {}", config.queue_num);
+        if fanout > 1 {
+            info!(
+                "DPI rules added for NFQUEUE {}-{} (fanout over {} queues)",
+                config.queue_num,
+                config.queue_num + fanout - 1,
+                fanout
+            );
+        } else {
+            info!("DPI rules added for NFQUEUE {}", config.queue_num);
+        }
     }
 
     /// Add TLS proxy redirect rules for transparent MITM interception
@@ -2098,5 +2133,48 @@ mod tests {
         let config = NftablesConfig::default();
         let fw = Firewall::new(config);
         assert_eq!(fw.config.table_name, "crmonban");
+    }
+
+    fn dpi_rules_json(queue_count: u16) -> String {
+        let fw = Firewall::new(NftablesConfig::default());
+        let mut batch = Batch::new();
+        let dpi = crate::config::DpiConfig {
+            enabled: true,
+            queue_num: 100,
+            queue_count,
+            ..Default::default()
+        };
+        fw.add_dpi_rules(&mut batch, &dpi);
+        serde_json::to_string(&batch.to_nftables()).unwrap()
+    }
+
+    /// With queue_count > 1 the DPI queue statement must span the fanout range
+    /// (`queue flags bypass to 100-103`) so the kernel spreads HOST PAIRS over
+    /// the queues the listeners bind (plan 2.3) — and it must NOT carry the nft
+    /// `fanout` flag, which is per-CPU fanout and splits a connection's two
+    /// directions across shards (breaking every two-way check; verified live).
+    #[test]
+    fn dpi_queue_rule_fans_out_over_queue_range() {
+        let json = dpi_rules_json(4);
+        assert!(
+            json.contains(r#""range":[100,103]"#),
+            "queue rule must span 100-103: {json}"
+        );
+        assert!(
+            !json.contains(r#""fanout""#),
+            "cpu-fanout flag splits flow directions across shards: {json}"
+        );
+        assert!(json.contains(r#""bypass""#), "bypass flag missing: {json}");
+    }
+
+    /// queue_count = 1 keeps the historical single-queue statement, with
+    /// bypass (fail-open) and no fanout flag.
+    #[test]
+    fn dpi_queue_rule_single_queue_unchanged() {
+        let json = dpi_rules_json(1);
+        assert!(json.contains(r#""num":100"#), "single queue num missing: {json}");
+        assert!(!json.contains(r#""range""#), "no range for one queue: {json}");
+        assert!(!json.contains(r#""fanout""#), "no fanout for one queue: {json}");
+        assert!(json.contains(r#""bypass""#), "bypass flag missing: {json}");
     }
 }

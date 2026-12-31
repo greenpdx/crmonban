@@ -62,8 +62,17 @@ impl Default for CaptureMethod {
 pub struct CaptureConfig {
     /// Capture method
     pub method: CaptureMethod,
-    /// NFQUEUE number (for nfqueue method)
+    /// NFQUEUE number (for nfqueue method). With `queues` > 1 this is the FIRST
+    /// of a contiguous fanout range; shard i binds `nfqueue_num + i`.
     pub nfqueue_num: u16,
+    /// NFQUEUE fanout width (plan 2.3): how many queues — and with them
+    /// capture+pipeline shards — the engine runs. Honoured only by the nfqueue
+    /// method; passive captures (af_packet/pcap) always run one, since N
+    /// captures on one interface would each see every packet. The nftables
+    /// queue rule must span the same range (`queue flags bypass to base-(base+N-1)`);
+    /// the daemon derives both from `packet_engine.workers`.
+    #[serde(default = "default_capture_queues")]
+    pub queues: u16,
     /// Interface name (for af_packet method)
     pub interface: Option<String>,
     /// PCAP file path (for pcap method)
@@ -85,11 +94,16 @@ pub struct CaptureConfig {
     pub l2_detection: Option<L2InspectConfig>,
 }
 
+fn default_capture_queues() -> u16 {
+    1
+}
+
 impl Default for CaptureConfig {
     fn default() -> Self {
         Self {
             method: CaptureMethod::Nfqueue,
             nfqueue_num: 0,
+            queues: default_capture_queues(),
             interface: None,
             pcap_file: None,
             snaplen: 65535,
