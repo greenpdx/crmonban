@@ -288,12 +288,8 @@ fn record_ssl_connection(
 /// `flow:established` could ever match. (`Flow::is_established` is not used
 /// here: it is true for a UDP flow from its first packet.)
 fn signature_flow_established(flow: &crate::core::Flow) -> bool {
-    use crate::core::FlowState as State;
-    match flow.state {
-        State::Established => true,
-        State::UdpActive => flow.fwd_packets > 0 && flow.bwd_packets > 0,
-        _ => false,
-    }
+    // One definition for "established", shared with the ban gate (audit 4.1).
+    flow.two_way_confirmed()
 }
 
 /// Longest prefix of `s` that is at most `max_bytes` long and ends on a char

@@ -165,16 +165,46 @@ impl PipelineConfig {
     }
 }
 
+/// Detections whose evidence is many packets of behavior from one source
+/// (scans, sweeps, floods, brute force, long-term patterns). Their traffic is
+/// unestablished by nature, so they may carry a ban without a two-way flow.
+/// Everything else — a signature or content match, a protocol anomaly — can be
+/// triggered by a single packet, which a blind spoofer can send with any
+/// source address, so it may only ban when the flow is two-way confirmed
+/// (audit 4.1).
+fn may_ban_one_way(event_type: &DetectionType) -> bool {
+    matches!(
+        event_type,
+        DetectionType::PortScan
+            | DetectionType::NetworkScan
+            | DetectionType::DoS
+            | DetectionType::BruteForce
+            | DetectionType::Beaconing
+            | DetectionType::DataExfiltration
+    )
+}
+
 /// Align emitted event actions with the ENFORCED policy verdict, so the
 /// daemon's ban bridge bans the source exactly when the engine actually blocks
 /// it, not on a pre-policy stage suggestion that the alert analyzer (confidence
-/// plus per-severity policy) downgraded to Accept. One ban per blocking verdict:
-/// the first event carries it and the rest alert.
-fn align_event_actions(events: &mut [DetectionEvent], blocking: bool) {
+/// plus per-severity policy) downgraded to Accept. At most one ban per blocking
+/// verdict: the first ban-eligible event carries it and the rest alert.
+fn align_event_actions(events: &mut [DetectionEvent], blocking: bool, src_two_way: bool) {
     if blocking {
+        // The ban rides on the first event that is allowed to carry one
+        // (audit 4.1): any event when the source's flow is two-way confirmed,
+        // otherwise the first behavioral detection. When no event qualifies,
+        // the first event records the enforcement as Drop — the packet and
+        // flow are still blocked by the verdict, but the ban bridge bans only
+        // on Ban, so a spoofable single-packet match cannot ban an address.
+        let ban_idx = events
+            .iter()
+            .position(|ev| src_two_way || may_ban_one_way(&ev.event_type));
         for (i, ev) in events.iter_mut().enumerate() {
-            ev.action = if i == 0 {
+            ev.action = if Some(i) == ban_idx {
                 DetectionAction::Ban
+            } else if i == 0 && ban_idx.is_none() {
+                DetectionAction::Drop
             } else {
                 DetectionAction::Alert
             };
@@ -408,6 +438,13 @@ impl Pipeline {
                             }
                         };
                         let blocking = analysis.verdict.is_blocking();
+                        // Ban gate (audit 4.1): only a two-way-confirmed flow
+                        // lets a single-packet detection ban its source.
+                        let src_two_way = analysis
+                            .flow
+                            .as_ref()
+                            .map(|f| f.two_way_confirmed())
+                            .unwrap_or(false);
 
                         // Cache the flow disposition (TCP/UDP only). Bad is sticky
                         // for the rest of the stream; good is cached only when
@@ -442,7 +479,7 @@ impl Pipeline {
                         // One ban per newly-bad flow; the flow cache suppresses
                         // repeats for cacheable protocols.
                         let mut events = analysis.events;
-                        align_event_actions(&mut events, blocking);
+                        align_event_actions(&mut events, blocking, src_two_way);
 
                         // Record latency
                         let latency_us = packet_start.elapsed().as_micros() as u64;
@@ -479,7 +516,7 @@ impl Pipeline {
                             }
                         };
                         // Nothing is enforced at shutdown: report only.
-                        align_event_actions(&mut events, false);
+                        align_event_actions(&mut events, false, false);
                         for event in events {
                             if let Some(ref writer) = self.db_writer {
                                 writer.record_event(event.clone());
@@ -515,9 +552,10 @@ impl Pipeline {
                         }
                     };
                     for (mut events, blocking) in swept {
-                        // Same rule as for packets: the first event carries the
-                        // ban when the analyzer decided to block this source.
-                        align_event_actions(&mut events, blocking);
+                        // Same rule as for packets. Swept events are the
+                        // behavioral detectors' (scans that stopped), which
+                        // may ban without a two-way flow by type.
+                        align_event_actions(&mut events, blocking, false);
                         events_this_interval += events.len() as u64;
                         if !self.forward_events(events).await {
                             return Ok(());
@@ -980,14 +1018,52 @@ mod tests {
         };
 
         let mut events = vec![make(DetectionAction::Alert), make(DetectionAction::Ban), make(DetectionAction::Drop)];
-        align_event_actions(&mut events, true);
+        align_event_actions(&mut events, true, true);
         let actions: Vec<_> = events.iter().map(|e| e.action).collect();
         assert_eq!(actions, vec![DetectionAction::Ban, DetectionAction::Alert, DetectionAction::Alert]);
 
         let mut events = vec![make(DetectionAction::Ban), make(DetectionAction::Drop), make(DetectionAction::Log)];
-        align_event_actions(&mut events, false);
+        align_event_actions(&mut events, false, true);
         let actions: Vec<_> = events.iter().map(|e| e.action).collect();
         assert_eq!(actions, vec![DetectionAction::Alert, DetectionAction::Alert, DetectionAction::Log]);
+    }
+
+    /// The ban gate of audit 4.1: on a one-way flow, only behavioral
+    /// detections may carry the ban; single-packet content detections record
+    /// a Drop (enforced, not banned), and when both kinds are present the ban
+    /// moves to the behavioral event instead of being lost.
+    #[test]
+    fn align_event_actions_gates_bans_on_one_way_flows() {
+        let ip = "203.0.113.9".parse().unwrap();
+        let make = |t| {
+            DetectionEvent::new(t, crate::core::Severity::Critical, ip, ip, "x".into())
+                .with_action(DetectionAction::Drop)
+        };
+
+        // One-way flow, content-only evidence: no ban anywhere; the first
+        // event records the enforced drop.
+        let mut events = vec![
+            make(DetectionType::SignatureMatch),
+            make(DetectionType::ProtocolAnomaly),
+        ];
+        align_event_actions(&mut events, true, false);
+        let actions: Vec<_> = events.iter().map(|e| e.action).collect();
+        assert_eq!(actions, vec![DetectionAction::Drop, DetectionAction::Alert]);
+
+        // One-way flow, mixed evidence: the ban rides the behavioral event,
+        // not the (spoofable) signature match in front of it.
+        let mut events = vec![
+            make(DetectionType::SignatureMatch),
+            make(DetectionType::PortScan),
+        ];
+        align_event_actions(&mut events, true, false);
+        let actions: Vec<_> = events.iter().map(|e| e.action).collect();
+        assert_eq!(actions, vec![DetectionAction::Alert, DetectionAction::Ban]);
+
+        // Two-way-confirmed flow: a content detection may ban.
+        let mut events = vec![make(DetectionType::SignatureMatch)];
+        align_event_actions(&mut events, true, true);
+        assert_eq!(events[0].action, DetectionAction::Ban);
     }
 
 

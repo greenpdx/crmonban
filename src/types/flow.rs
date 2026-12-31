@@ -292,6 +292,25 @@ pub struct Flow {
 }
 
 impl Flow {
+    /// Whether this flow's source address is confirmed by a two-way exchange:
+    /// a completed TCP handshake, or UDP packets seen in both directions.
+    ///
+    /// This is the ban gate of audit 4.1. A blind spoofer can trigger
+    /// detections with one-way packets (and even draw replies through the
+    /// gateway), but cannot complete a handshake, because it never sees the
+    /// SYN-ACK. One-way evidence may drop packets; only two-way evidence may
+    /// ban the address — except the behavioral multi-packet detectors (scans,
+    /// floods, brute force), whose traffic is unestablished by nature. The
+    /// signature engine uses the same definition for `flow:established`.
+    #[inline]
+    pub fn two_way_confirmed(&self) -> bool {
+        match self.state {
+            FlowState::Established => true,
+            FlowState::UdpActive => self.fwd_packets > 0 && self.bwd_packets > 0,
+            _ => false,
+        }
+    }
+
     /// Create a new flow from the first packet
     #[inline]
     pub fn new(id: u64, pkt: &Packet) -> Self {

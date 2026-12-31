@@ -1925,10 +1925,15 @@ async fn start_packet_engine(
             // to Ban only when it actually enforces a block) escalates to banning
             // the source so its future traffic is dropped in-kernel (@blocked) and
             // never re-queued.
-            if matches!(
-                ev.action,
-                DetectionAction::Drop | DetectionAction::Reject | DetectionAction::Ban
-            ) {
+            //
+            // Ban means ban, and nothing else does (audit 4.1): the pipeline's
+            // align step grants Ban only to ban-eligible evidence — a two-way
+            // confirmed flow, or a behavioral multi-packet detection. An event
+            // that arrives here as Drop (a blocked one-way content match, a
+            // contained panic) was enforced by the inline verdict already;
+            // banning on it would let a blind spoofer ban any address with one
+            // crafted packet.
+            if matches!(ev.action, DetectionAction::Ban) {
                 let now = std::time::Instant::now();
                 let recent = recently_banned
                     .get(&ev.src_ip)

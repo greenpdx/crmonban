@@ -21,6 +21,30 @@ struct ConnKey {
     dst_port: u16,
 }
 
+impl ConnKey {
+    /// Direction-independent form: the lower (ip, port) endpoint first. The
+    /// bool says whether this packet ran in the normalized direction. Both
+    /// directions of a conversation then share one tracker entry, which is
+    /// what lets the engine know a flow is two-way (see `ConnState`).
+    fn normalized(&self) -> (ConnKey, bool) {
+        let a = (self.src_ip, self.src_port);
+        let b = (self.dst_ip, self.dst_port);
+        if a <= b {
+            (self.clone(), true)
+        } else {
+            (
+                ConnKey {
+                    src_ip: self.dst_ip,
+                    dst_ip: self.src_ip,
+                    src_port: self.dst_port,
+                    dst_port: self.src_port,
+                },
+                false,
+            )
+        }
+    }
+}
+
 /// Connection state for packet counting
 #[derive(Debug)]
 struct ConnState {
@@ -31,6 +55,13 @@ struct ConnState {
     // then dropped every later packet of the flow, killing long transfers.
     packets_seen: u32,
     created_at: std::time::Instant,
+    /// Whether packets were seen in the normalized key's direction and in the
+    /// reverse one. Both true means the conversation is two-way, so the
+    /// sender's address cannot be blindly spoofed: only then may a detection
+    /// ban (audit 4.1). A queue that sees one direction only (the input
+    /// chain) can therefore drop but never ban.
+    fwd_seen: bool,
+    bwd_seen: bool,
 }
 
 /// Threat detection result
@@ -388,7 +419,13 @@ impl DpiEngine {
     }
 
     /// Process a packet from NFQUEUE
-    pub fn process_packet(&mut self, data: &[u8]) -> (Verdict, Option<(IpAddr, Vec<ThreatMatch>)>) {
+    /// Inspect one packet. The report's bool says whether the conversation
+    /// was two-way at detection time: only then may the caller ban the source
+    /// (audit 4.1); either way the verdict already handles the packet.
+    pub fn process_packet(
+        &mut self,
+        data: &[u8],
+    ) -> (Verdict, Option<(IpAddr, Vec<ThreatMatch>, bool)>) {
         // Test-only trip wire for the panic-containment test below. Compiled
         // out of every non-test build.
         #[cfg(test)]
@@ -449,20 +486,31 @@ impl DpiEngine {
             return (Verdict::Accept, None);
         }
 
-        // Connection tracking
-        let conn_key = ConnKey {
+        // Connection tracking, direction-independent: one entry per
+        // conversation with a flag per direction, so packets_seen counts BOTH
+        // directions against packets_per_conn.
+        let (conn_key, is_forward) = ConnKey {
             src_ip,
             dst_ip,
             src_port,
             dst_port,
-        };
+        }
+        .normalized();
 
         let conn_state = self.conn_tracker.entry(conn_key.clone()).or_insert(ConnState {
             packets_seen: 0,
             created_at: std::time::Instant::now(),
+            fwd_seen: false,
+            bwd_seen: false,
         });
 
         conn_state.packets_seen = conn_state.packets_seen.saturating_add(1);
+        if is_forward {
+            conn_state.fwd_seen = true;
+        } else {
+            conn_state.bwd_seen = true;
+        }
+        let two_way = conn_state.fwd_seen && conn_state.bwd_seen;
 
         // Only inspect first N packets
         if conn_state.packets_seen > u32::from(self.config.packets_per_conn) {
@@ -538,7 +586,7 @@ impl DpiEngine {
                 threats.iter().map(|t| &t.rule_name).collect::<Vec<_>>()
             );
 
-            (verdict, Some((src_ip, threats)))
+            (verdict, Some((src_ip, threats, two_way)))
         }
     }
 
@@ -590,7 +638,6 @@ fn feed_malware_obs(data: &[u8], tx: &mpsc::Sender<crate::malware_detect::Malwar
     }
 }
 
-/// Start DPI processing loop
 /// Run the engine on one packet with panic containment: a panic inside
 /// inspection drops THIS packet (fail closed) instead of killing the DPI
 /// thread — after which the queue's bypass flag would fail open and nothing
@@ -600,7 +647,7 @@ fn feed_malware_obs(data: &[u8], tx: &mpsc::Sender<crate::malware_detect::Malwar
 fn inspect_contained(
     engine: &std::sync::Mutex<DpiEngine>,
     data: &[u8],
-) -> (Verdict, Option<(IpAddr, Vec<ThreatMatch>)>) {
+) -> (Verdict, Option<(IpAddr, Vec<ThreatMatch>, bool)>) {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match engine.lock() {
         Ok(mut engine) => engine.process_packet(data),
         Err(poisoned) => {
@@ -667,19 +714,32 @@ pub async fn start_dpi(
                     let (verdict, threat_info) = inspect_contained(&engine_clone, data);
 
                     // Handle detected threats
-                    if let Some((src_ip, threats)) = threat_info {
+                    if let Some((src_ip, threats, two_way)) = threat_info {
                         if action == "ban" {
                             let threat_names: Vec<_> =
                                 threats.iter().map(|t| t.rule_name.as_str()).collect();
-                            let reason = format!("DPI: {}", threat_names.join(", "));
+                            if two_way {
+                                let reason = format!("DPI: {}", threat_names.join(", "));
 
-                            // Send ban event
-                            let _ = event_tx_clone.blocking_send(MonitorEvent::Ban {
-                                ip: src_ip,
-                                service: "dpi".to_string(),
-                                reason,
-                                duration_secs: ban_time,
-                            });
+                                // Send ban event
+                                let _ = event_tx_clone.blocking_send(MonitorEvent::Ban {
+                                    ip: src_ip,
+                                    service: "dpi".to_string(),
+                                    reason,
+                                    duration_secs: ban_time,
+                                });
+                            } else {
+                                // Ban gate (audit 4.1): a one-way conversation
+                                // means the source may be blindly spoofed — one
+                                // crafted packet must not ban an address. The
+                                // packet itself is still dropped by the verdict.
+                                // (At most one report per source per minute, so
+                                // this cannot flood the log.)
+                                info!(
+                                    "DPI: {} matched {:?} on a one-way flow — dropped, not banned (spoofable source)",
+                                    src_ip, threat_names
+                                );
+                            }
                         }
                     }
 
@@ -1045,6 +1105,61 @@ mod tests {
             "high-byte RC4 cipher ID should be detected: {:?}",
             matches.iter().map(|m| &m.rule_name).collect::<Vec<_>>()
         );
+    }
+
+    /// Ban gate (audit 4.1): a detection on a one-way conversation reports
+    /// two_way=false (drop only, no ban); once the reverse direction has been
+    /// seen, the same detection reports two_way=true and may ban.
+    #[test]
+    fn test_dpi_ban_requires_two_way_conn() {
+        let make_engine = || {
+            DpiEngine::new(DpiConfig {
+                enabled: true,
+                detect_cmdi: true,
+                action: "ban".to_string(),
+                packets_per_conn: 10,
+                inspected_ports: vec![],
+                excluded_ports: vec![],
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let attack = {
+            let payload = b"GET /?q=$(cat /etc/passwd) HTTP/1.1\r\nHost: x\r\n\r\n";
+            let builder =
+                etherparse::PacketBuilder::ipv4([198, 18, 66, 10], [198, 18, 77, 10], 64)
+                    .tcp(43212, 80, 1, 64240);
+            let mut pkt = Vec::with_capacity(builder.size(payload.len()));
+            builder.write(&mut pkt, payload).unwrap();
+            pkt
+        };
+
+        // One-way: only the attacker's direction was ever seen.
+        let mut engine = make_engine();
+        let (verdict, report) = engine.process_packet(&attack);
+        assert!(matches!(verdict, Verdict::Drop), "packet must still drop");
+        let (_, _, two_way) = report.expect("detection must still be reported");
+        assert!(!two_way, "a one-way conversation must not be ban-eligible");
+
+        // Two-way: the server answered first (through the same queue), so the
+        // source demonstrably receives packets.
+        let mut engine = make_engine();
+        let reply = {
+            let payload = b"HTTP/1.1 200 OK\r\n\r\n";
+            let builder =
+                etherparse::PacketBuilder::ipv4([198, 18, 77, 10], [198, 18, 66, 10], 64)
+                    .tcp(80, 43212, 1, 64240);
+            let mut pkt = Vec::with_capacity(builder.size(payload.len()));
+            builder.write(&mut pkt, payload).unwrap();
+            pkt
+        };
+        let (reply_verdict, reply_report) = engine.process_packet(&reply);
+        assert!(matches!(reply_verdict, Verdict::Accept));
+        assert!(reply_report.is_none());
+        let (verdict, report) = engine.process_packet(&attack);
+        assert!(matches!(verdict, Verdict::Drop));
+        let (_, _, two_way) = report.expect("detection must be reported");
+        assert!(two_way, "a two-way conversation is ban-eligible");
     }
 
     #[test]
