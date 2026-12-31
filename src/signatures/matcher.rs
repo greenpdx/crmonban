@@ -1349,10 +1349,14 @@ impl SignatureEngine {
             if flags.not_established && flow_state.established {
                 return false;
             }
-            if flags.to_server && !flow_state.to_server {
+            // `from_client` is a synonym for `to_server`, and `from_server` for
+            // `to_client`. The parser stores them in separate fields; they
+            // were parsed but never tested, so rules written with the `from_`
+            // spelling matched in both directions.
+            if (flags.to_server || flags.from_client) && !flow_state.to_server {
                 return false;
             }
-            if flags.to_client && flow_state.to_server {
+            if (flags.to_client || flags.from_server) && flow_state.to_server {
                 return false;
             }
         }
@@ -2332,6 +2336,24 @@ mod tests {
         // A plain `->` rule does not depend on the flow direction label.
         let other = FlowState { established: true, to_server: false };
         assert_eq!(sids(&engine.match_packet(&req, &ctx, &other)), vec![7002]);
+    }
+
+    /// `flow:from_server` and `flow:from_client` gate direction like their
+    /// `to_client` / `to_server` synonyms.
+    #[test]
+    fn flow_from_server_and_from_client_gate_direction() {
+        let engine = engine_from_text(&[
+            r#"alert tcp any any -> any any (msg:"fs"; flow:established,from_server; content:"TOKEN"; sid:7005; rev:1;)"#,
+            r#"alert tcp any any -> any any (msg:"fc"; flow:established,from_client; content:"TOKEN"; sid:7006; rev:1;)"#,
+        ]);
+        let ctx = ProtocolContext::None;
+        let pkt = make_tcp_packet("10.0.0.1", "192.168.1.1", 40000, 80, b"TOKEN");
+
+        let to_server = FlowState { established: true, to_server: true };
+        assert_eq!(sids(&engine.match_packet(&pkt, &ctx, &to_server)), vec![7006]);
+
+        let to_client = FlowState { established: true, to_server: false };
+        assert_eq!(sids(&engine.match_packet(&pkt, &ctx, &to_client)), vec![7005]);
     }
 
     /// `<>` matches either orientation, `<-` only the reversed one.
