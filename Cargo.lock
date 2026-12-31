@@ -1035,6 +1035,7 @@ dependencies = [
  "dotenvy",
  "etherparse",
  "flate2",
+ "futures-util",
  "gethostname",
  "hdrhistogram",
  "hex",

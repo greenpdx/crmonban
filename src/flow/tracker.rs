@@ -47,7 +47,6 @@ impl FlowTracker {
         self.stats.bytes_processed += pkt.raw_len as u64;
 
         // Get or create flow
-        let key = FlowKey::from_packet(pkt);
         let (flow, is_new) = self.table.get_or_create(pkt);
 
         // Track new flows
@@ -75,15 +74,16 @@ impl FlowTracker {
         // Periodic cleanup
         self.maybe_cleanup();
 
-        // Return flow reference (need to get it again due to borrow checker)
-        // Flow was just created/updated, so it should always exist unless cleanup
-        // removed it (which shouldn't happen since we just updated its timeout)
-        if self.table.get(&key).is_none() {
-            // Re-create the flow if it was somehow removed during cleanup
-            let _ = self.table.get_or_create(pkt);
+        // Return the flow reference (looked up again due to the borrow
+        // checker). Cleanup should not evict a flow whose timeout was just
+        // refreshed, but if it ever does, get_or_create recreates it instead
+        // of panicking on the packet path (audit 4.2; this expect was the
+        // flagged panic site).
+        let (flow, recreated) = self.table.get_or_create(pkt);
+        if recreated {
+            debug!("flow recreated after cleanup evicted it mid-process");
+            self.stats.flows_created += 1;
         }
-        // Safe: we either had the flow or just re-created it
-        let flow = self.table.get(&key).expect("Flow should exist after get_or_create");
         (flow, direction)
     }
 
