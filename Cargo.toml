@@ -17,17 +17,17 @@ crvecdb = "0.1"
 nftables = "0.6.3"
 
 # CLI
-clap = { version = "*", features = ["derive", "env"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 
 # Async runtime
-tokio = { version = "*", features = ["full"] }
+tokio = { version = "1.52", features = ["full"] }
 
 # File watching
-notify = "*"
-notify-debouncer-mini = "*"
+notify = "8.2"
+notify-debouncer-mini = "0.7"
 
 # Pattern matching
-regex = { version = "*", features = ["std"] }
+regex = { version = "1.12", features = ["std"] }
 aho-corasick = "1.1"
 
 # Concurrent data structures
@@ -35,19 +35,19 @@ dashmap = "5.5"
 smallvec = "1.11"
 
 # Signature engine dependencies (optional)
-nom = { version = "*", optional = true }
-parking_lot = { version = "*", optional = true }
+nom = { version = "8.0", optional = true }
+parking_lot = { version = "0.12", optional = true }
 
 # Hyperscan high-performance regex matching (optional)
 # Requires libhyperscan-dev on Debian/Ubuntu: apt install libhyperscan-dev
 hyperscan = { version = "0.3", optional = true }
 
 # Flow tracking and protocol analysis dependencies (optional)
-md5 = { version = "*", optional = true }
+md5 = { version = "0.8", optional = true }
 
 # Threat intelligence dependencies (optional)
 bincode = { version = "2", optional = true, features = ["serde"] }
-async-trait = { version = "*", optional = true }
+async-trait = { version = "0.1", optional = true }
 
 # ML/Anomaly detection dependencies (optional)
 rand = { version = "0.9", optional = true }
@@ -62,67 +62,67 @@ tiktoken-rs = { version = "0.5", optional = true }
 base64 = { version = "0.22", optional = true }
 
 # Correlation and packet engine dependencies (optional)
-crossbeam-channel = { version = "*", optional = true }
-num_cpus = { version = "*", optional = true }
+crossbeam-channel = { version = "0.5", optional = true }
+num_cpus = { version = "1.17", optional = true }
 
 # Parallel processing
 rayon = { version = "1.10", optional = true }
 
 # Database
-rusqlite = { version = "*", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
 
 # Serialization
-serde = { version = "*", features = ["derive"] }
-serde_json = "*"
-toml = "*"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.1"
 
 # HTTP client for intel gathering.
 # rustls-tls (pure Rust) instead of the default native-tls, so the build has no
 # OpenSSL C dependency and cross-compiles to any architecture unchanged.
-reqwest = { version = "*", default-features = false, features = ["json", "query", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 flate2 = "1"
 tar = "0.4"
 
 # Date/time
-chrono = { version = "*", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde"] }
 
 # Directory paths
-dirs-next = "*"
+dirs-next = "2.0"
 
 # Unix utilities
-libc = "*"
+libc = "0.2"
 nix = { version = "0.30", features = ["signal"] }
 
 # Logging
-tracing = "*"
-tracing-subscriber = { version = "*", features = ["env-filter"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Error handling
-thiserror = "*"
-anyhow = "*"
+thiserror = "2.0"
+anyhow = "1.0"
 
 # IP address handling
-ipnetwork = { version = "*", features = ["serde"] }
+ipnetwork = { version = "0.21", features = ["serde"] }
 
 # GeoIP database
 maxminddb = "0.24"
 
 # DNS lookups
-trust-dns-resolver = "*"
+trust-dns-resolver = "0.23"
 
 # PID file and daemon
-daemonize = "*"
+daemonize = "0.5"
 
 # D-Bus integration (optional)
-zbus = { version = "*", optional = true }
+zbus = { version = "5.17", optional = true }
 
 # SIEM export
-uuid = { version = "*", features = ["v4", "serde"] }
-hostname = "*"
+uuid = { version = "1.23", features = ["v4", "serde"] }
+hostname = "0.4"
 
 # Pretty tables for CLI output
-tabled = "*"
-colored = "*"
+tabled = "0.21"
+colored = "3.1"
 
 # NFQUEUE for deep packet inspection
 nfq = "0.2"
@@ -138,26 +138,26 @@ hex = "0.4"
 gethostname = "0.5"
 
 # Packet parsing
-etherparse = "*"
-pcap = "*"
+etherparse = "0.20"
+pcap = "2.4"
 pcap-file = "2.0"
 
 # Profiling/Benchmarking (optional for profiling feature)
-hdrhistogram = { version = "*", optional = true }
+hdrhistogram = { version = "7.5", optional = true }
 
 # Wireless 802.11 support (optional for wireless feature)
 neli = { version = "0.6", optional = true }
 neli-wifi = { version = "0.6", optional = true }
 
 # TLS/SSL for MITM proxy
-tokio-rustls = "*"
-rustls = "*"
-rustls-pemfile = "*"
-rcgen = "*"
-webpki-roots = "*"
-x509-parser = "*"
-time = "*"
-pem = "*"
+tokio-rustls = "0.26"
+rustls = "0.23"
+rustls-pemfile = "2.2"
+rcgen = "0.14"
+webpki-roots = "1.0"
+x509-parser = "0.18"
+time = "0.3"
+pem = "3.0"
 pnet = "0.35.0"
 
 [[bin]]
@@ -377,7 +377,7 @@ extra34 = []
 wireless = ["dep:neli", "dep:neli-wifi"]
 
 [dev-dependencies]
-tempfile = "*"
+tempfile = "3.27"
 
 [profile.release]
 # Link-Time Optimization - optimizes across crate boundaries
