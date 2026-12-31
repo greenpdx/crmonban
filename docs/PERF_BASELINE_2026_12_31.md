@@ -158,7 +158,42 @@ novelty, so an immediately repeated scan of the same ports is invisible to
 it by design (the log monitor's 60 s window also overlaps). A back-to-back
 run fails step 1 spuriously; after a 5-minute cooldown it passes.
 
-## 6. Reproduction
+## 6. After the signature-candidate cache (same day)
+
+The signature stage's 244 µs turned out not to be pattern matching at all.
+`get_non_prefilter_rules` — the set of rules the Aho-Corasick prefilter
+cannot cover — was recomputed on **every packet** by walking **every loaded
+rule** (36,404 with the ET set) and scanning each rule's option list. Its
+result depends only on (protocol, context kind) and the rule set, so it is
+now computed once per key and cached (`non_prefilter_cache`, invalidated on
+`add_rule`). With the ET set that cache holds 131 tcp+http candidates. A new
+ignored micro-bench (`profile_match_packet_with_ruleset`) measures
+`match_packet` against a real rules directory by hand.
+
+| metric | after PR E | after the cache |
+|---|---|---|
+| LAN all-stages mean / p99 | 259 / 304 µs | **18.0 / 28.3 µs** (−93%) |
+| LAN throughput (one worker) | 3,850 pkt/s | **55,027 pkt/s** (14.3×) |
+| signatures stage | 244 µs (94.6%) | **7.3 µs** (41.6%) |
+| WAN mean / throughput | 250 µs / 3,989 pkt/s | 29.2 µs / 33,722 pkt/s |
+| match_packet micro (http+ctx / bare syn) | — | 10.8 / 7.0 µs |
+| detections (LAN replay) | TP 209, FP 0, first at pkt 9 | **identical** |
+| live 64 B flood forwarded | 29.7 Mbit/s ≈ 58 kpps (92% loss) | **123 Mbit/s ≈ 240 kpps (70% loss)** |
+| live TCP bulk | 2.8–4.1 Gbit/s | 4.07 Gbit/s |
+
+The live gain is indirect but real: the passive engine stops burning a vCPU
+rescanning the rule table, and on the 2-vCPU VM that core now serves the
+DPI queue. The detection ceiling moves from ~3.7k to ~34–55k packets/s —
+the same order as what the box forwards under flood, so detections no
+longer vanish wholesale under load. No rule semantics changed: candidate
+membership is computed by the same test as before, memoized; replay
+detections and the full lab battery (+ the #34 spoof test) are identical.
+
+After the cache the remaining profile is ip_filter (5.7 µs, 33%) and the
+AC scan itself on large payloads (WAN signatures 16.4 µs, 57%) — the next
+perf PRs' targets, after fanout.
+
+## 7. Reproduction
 
 ```sh
 # Record (on the gateway VM; generates the same mix):
