@@ -276,6 +276,21 @@ fn record_ssl_connection(
     }
 }
 
+/// Longest prefix of `s` that is at most `max_bytes` long and ends on a char
+/// boundary, with control characters escaped.
+///
+/// Text parsed from the wire is attacker-controlled: it can hold multi-byte
+/// characters (or U+FFFD from a lossy decode), so slicing it at a fixed byte
+/// offset can panic, and it can hold ESC or newlines, which must not reach a
+/// log or event message raw.
+fn wire_text_prefix(s: &str, max_bytes: usize) -> String {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].escape_debug().to_string()
+}
+
 fn trim_cr(line: &[u8]) -> &[u8] {
     if line.last() == Some(&b'\r') {
         &line[..line.len() - 1]
@@ -1097,7 +1112,7 @@ impl WorkerThread {
                                                 analysis.packet.src_ip(),
                                                 analysis.packet.dst_ip(),
                                                 format!("Possible DNS tunneling: {} ({} chars)",
-                                                    &query.name[..50.min(query.name.len())],
+                                                    wire_text_prefix(&query.name, 50),
                                                     query.name.len()),
                                             )
                                             .with_detector("protocol_analyzer")
@@ -1815,6 +1830,83 @@ mod tests {
     // ========================================================================
     // Integration Tests: Each stage triggers detection through to correlation
     // ========================================================================
+
+    #[test]
+    fn wire_text_prefix_respects_char_boundaries_and_escapes() {
+        assert_eq!(wire_text_prefix("abcdef", 3), "abc");
+        assert_eq!(wire_text_prefix("abc", 50), "abc");
+        assert_eq!(wire_text_prefix("", 50), "");
+        // 'é' is 2 bytes; a cut inside it backs off to the previous boundary.
+        assert_eq!(wire_text_prefix("aé", 2), "a");
+        assert_eq!(wire_text_prefix("aé", 3), "aé");
+        // Control characters are escaped, not passed through.
+        assert_eq!(wire_text_prefix("a\x1b[31m\nb", 50), "a\\u{1b}[31m\\nb");
+    }
+
+    /// Build a UDP DNS query whose single question has the given labels.
+    fn make_dns_query(labels: &[Vec<u8>]) -> Packet {
+        let src_ip = "192.168.1.100".parse().unwrap();
+        let dst_ip = "10.0.0.53".parse().unwrap();
+
+        // Header: id, flags (standard query, RD), QDCOUNT=1, AN/NS/AR = 0.
+        let mut payload: Vec<u8> = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in labels {
+            payload.push(label.len() as u8);
+            payload.extend_from_slice(label);
+        }
+        payload.push(0); // root label
+        payload.extend_from_slice(&[0, 1, 0, 1]); // QTYPE=A, QCLASS=IN
+
+        let mut packet = Packet::new(0, src_ip, dst_ip, IpProtocol::Udp, "lo");
+        if let Some(udp) = packet.udp_mut() {
+            udp.src_port = 40000;
+            udp.dst_port = 53;
+            udp.payload = payload;
+        }
+        packet.raw_len = 200;
+        packet
+    }
+
+    /// Regression: a DNS name longer than 100 bytes with a multi-byte character
+    /// straddling byte 50 used to panic the worker (`&name[..50]` is not a char
+    /// boundary). Release builds abort on panic and the queue rule fails open,
+    /// so one crafted query stopped all inspection.
+    #[tokio::test]
+    async fn dns_long_name_with_multibyte_char_does_not_panic() {
+        let mut pool = WorkerPool::default();
+        let mut config = config_single_stage(PipelineStage::ProtocolAnalysis);
+        config.enable_flows = true; // the protocol stage needs a flow
+
+        // Label 1 (63 bytes): 49 x 'a', then U+00E9 (0xC3 0xA9) at bytes 49-50,
+        // then 12 x 'a'. Label 2: 60 x 'b'. Name = 63 + 1 + 60 = 124 bytes.
+        let mut label1 = vec![b'a'; 49];
+        label1.extend_from_slice(&[0xC3, 0xA9]);
+        label1.extend_from_slice(&[b'a'; 12]);
+        let label2 = vec![b'b'; 60];
+
+        let events = pool.process(make_dns_query(&[label1, label2]), &config).await;
+
+        let tunneling: Vec<_> = events
+            .iter()
+            .filter(|e| e.message.contains("Possible DNS tunneling"))
+            .collect();
+        assert_eq!(tunneling.len(), 1, "long name should still be reported");
+        assert!(tunneling[0].message.contains("(124 chars)"));
+    }
+
+    /// Invalid UTF-8 in a label becomes U+FFFD (3 bytes) in the parsed name, so
+    /// the same boundary problem exists without any valid multi-byte input.
+    #[tokio::test]
+    async fn dns_long_name_with_invalid_utf8_does_not_panic() {
+        let mut pool = WorkerPool::default();
+        let mut config = config_single_stage(PipelineStage::ProtocolAnalysis);
+        config.enable_flows = true;
+
+        let label1 = vec![0xFFu8; 63];
+        let label2 = vec![0xFFu8; 63];
+        let events = pool.process(make_dns_query(&[label1, label2]), &config).await;
+        assert!(events.iter().any(|e| e.message.contains("Possible DNS tunneling")));
+    }
 
     /// Test 1: Flow Tracker stage
     /// Verifies that flow tracking updates flow state (no events, but metrics update)
