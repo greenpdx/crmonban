@@ -18,17 +18,21 @@
 //! Each stage has pass_count and marked_count counters for debugging.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
+use futures_util::FutureExt;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::core::{DetectionAction, DetectionEvent, FlowKey, IpProtocol, Packet};
+use crate::core::{
+    DetectionAction, DetectionEvent, DetectionType, FlowKey, IpProtocol, Packet, Severity,
+};
 use crate::database::{BatchedWriterHandle, IntervalStats};
 
 use super::flow_disposition::{FlowVerdictCache, FlowVerdictCacheConfig};
@@ -314,6 +318,9 @@ impl Pipeline {
                     let packet_id = packet.id;
                     let flow_key = FlowKey::from_packet(&packet);
                     let now = Instant::now();
+                    // Kept out of the move below, for the panic-containment
+                    // event's network context.
+                    let (src_ip, dst_ip) = (packet.src_ip(), packet.dst_ip());
 
                     // Only connection-ish protocols are flow-cached; ICMP "ports"
                     // are not connection identifiers, so ICMP is always inspected.
@@ -353,8 +360,53 @@ impl Pipeline {
                             latency_max_us = latency_us;
                         }
                     } else {
-                        // Full inspection: run the stages and read the verdict.
-                        let analysis = worker_pool.process_full(packet, &self.config).await;
+                        // Full inspection, with panic containment: a stage that
+                        // panics on a crafted packet costs that packet, not the
+                        // process (and with it the queue's fail-open bypass —
+                        // audit 4.2). Worker state may be mid-update for the
+                        // packet when this fires; the detectors are per-flow
+                        // heuristics, so that is accepted.
+                        let caught =
+                            AssertUnwindSafe(worker_pool.process_full(packet, &self.config))
+                                .catch_unwind()
+                                .await;
+                        let analysis = match caught {
+                            Ok(analysis) => analysis,
+                            Err(_panic) => {
+                                stats.write().panics_caught += 1;
+                                crate::panic_guard::note_contained("engine-pipeline");
+                                // Fail closed for this packet, and sticky-drop
+                                // the rest of its flow so a crafted stream
+                                // cannot re-panic a stage once per packet.
+                                if cacheable {
+                                    self.flow_cache.record(&flow_key, true, now);
+                                }
+                                if let Some(ref verdict_tx) = self.verdict_tx {
+                                    let _ = verdict_tx.send((packet_id, false, false));
+                                }
+                                let mut event = DetectionEvent::new(
+                                    DetectionType::MalformedPacket,
+                                    Severity::High,
+                                    src_ip,
+                                    dst_ip,
+                                    "packet-path panic contained; packet dropped, \
+                                     flow sticky-dropped"
+                                        .to_string(),
+                                );
+                                event.detector = "panic_guard".to_string();
+                                event.action = DetectionAction::Drop;
+                                events_this_interval += 1;
+                                if !self.forward_events(vec![event]).await {
+                                    return Ok(());
+                                }
+                                let latency_us = packet_start.elapsed().as_micros() as u64;
+                                latency_sum_us += latency_us;
+                                if latency_us > latency_max_us {
+                                    latency_max_us = latency_us;
+                                }
+                                continue;
+                            }
+                        };
                         let blocking = analysis.verdict.is_blocking();
 
                         // Cache the flow disposition (TCP/UDP only). Bad is sticky
@@ -415,7 +467,17 @@ impl Pipeline {
                     // not lost.
                     debug!("Packet channel closed, stopping pipeline");
                     if self.config.enable_layer234 {
-                        let mut events = worker_pool.flush_layer234().await;
+                        let mut events = match AssertUnwindSafe(worker_pool.flush_layer234())
+                            .catch_unwind()
+                            .await
+                        {
+                            Ok(events) => events,
+                            Err(_panic) => {
+                                stats.write().panics_caught += 1;
+                                crate::panic_guard::note_contained("layer234-flush");
+                                Vec::new()
+                            }
+                        };
                         // Nothing is enforced at shutdown: report only.
                         align_event_actions(&mut events, false);
                         for event in events {
@@ -439,7 +501,20 @@ impl Pipeline {
             if let Some(interval) = sweep_interval {
                 if last_sweep.elapsed() >= interval {
                     last_sweep = Instant::now();
-                    for (mut events, blocking) in worker_pool.sweep_layer234(wall_clock_ns()).await {
+                    // Same containment as the per-packet call: a panic while
+                    // judging aged-out windows loses that sweep, not the daemon.
+                    let swept = match AssertUnwindSafe(worker_pool.sweep_layer234(wall_clock_ns()))
+                        .catch_unwind()
+                        .await
+                    {
+                        Ok(swept) => swept,
+                        Err(_panic) => {
+                            stats.write().panics_caught += 1;
+                            crate::panic_guard::note_contained("layer234-sweep");
+                            Vec::new()
+                        }
+                    };
+                    for (mut events, blocking) in swept {
                         // Same rule as for packets: the first event carries the
                         // ban when the analyzer decided to block this source.
                         align_event_actions(&mut events, blocking);
@@ -797,6 +872,103 @@ mod tests {
         let event = wait_for_port_scan(&mut event_rx, Duration::from_secs(1))
             .expect("the shutdown flush did not report the scan");
         assert_eq!(event.action, DetectionAction::Alert, "nothing is enforced at shutdown");
+    }
+
+    /// A stage panic on one packet must cost that packet, not the daemon:
+    /// the packet gets a fail-closed DROP verdict, a panic_guard event is
+    /// emitted, the panic counter moves, and the loop goes on to inspect and
+    /// verdict later packets. Before the containment boundary this test
+    /// killed the pipeline thread on the first packet.
+    #[test]
+    fn panic_on_one_packet_is_contained_and_dropped() {
+        let (packet_tx, packet_rx) = crossbeam_channel::bounded::<Packet>(100);
+        let (event_tx, mut event_rx) = mpsc::channel(100);
+        let (verdict_tx, verdict_rx) = crossbeam_channel::unbounded::<(u64, bool, bool)>();
+
+        let mut config = PipelineConfig::default();
+        config.enable_ipfilter = false;
+        config.enable_flows = false;
+        config.enable_layer234 = true;
+
+        let pipeline = Pipeline::new(config, packet_rx, event_tx).with_verdict_sink(verdict_tx);
+        let stats = Arc::new(RwLock::new(EngineStats::default()));
+        let run_stats = stats.clone();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let worker_config = WorkerConfig { rules_dir: None, ..Default::default() };
+            rt.block_on(pipeline.run(worker_config, run_stats)).unwrap();
+        });
+
+        // Packet 1 trips the worker's test-only panic.
+        let mut evil = Packet::new(
+            1,
+            "203.0.113.9".parse().unwrap(),
+            "192.168.1.10".parse().unwrap(),
+            IpProtocol::Tcp,
+            "lo",
+        );
+        if let Some(tcp) = evil.tcp_mut() {
+            tcp.src_port = 40000;
+            tcp.dst_port = 80;
+            tcp.payload = b"__crmonban_panic__".to_vec();
+        }
+        packet_tx.send(evil).unwrap();
+
+        // Packet 2 (a different flow) must still be inspected afterwards.
+        let mut normal = Packet::new(
+            2,
+            "198.51.100.7".parse().unwrap(),
+            "192.168.1.10".parse().unwrap(),
+            IpProtocol::Tcp,
+            "lo",
+        );
+        if let Some(tcp) = normal.tcp_mut() {
+            tcp.src_port = 50000;
+            tcp.dst_port = 443;
+        }
+        packet_tx.send(normal).unwrap();
+
+        // The panicking packet fails closed; the next one is judged normally.
+        let (id, accept, mark) = verdict_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no verdict for the panicking packet — pipeline died?");
+        assert_eq!(id, 1);
+        assert!(!accept, "a packet that panics a stage must be dropped");
+        assert!(!mark);
+
+        let (id, accept, _mark) = verdict_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no verdict for the packet after the panic — pipeline died?");
+        assert_eq!(id, 2);
+        assert!(accept, "a clean packet after a contained panic must pass");
+
+        // The containment is counted and reported as an event.
+        assert_eq!(stats.read().panics_caught, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_guard_event = false;
+        while Instant::now() < deadline && !saw_guard_event {
+            match event_rx.try_recv() {
+                Ok(event) if event.detector == "panic_guard" => {
+                    assert_eq!(event.event_type, DetectionType::MalformedPacket);
+                    assert_eq!(event.action, DetectionAction::Drop);
+                    assert_eq!(
+                        event.src_ip,
+                        "203.0.113.9".parse::<std::net::IpAddr>().unwrap()
+                    );
+                    saw_guard_event = true;
+                }
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(saw_guard_event, "no panic_guard event was emitted");
+
+        // The pipeline thread shuts down cleanly — it never unwound.
+        drop(packet_tx);
+        handle.join().unwrap();
     }
 
     #[test]

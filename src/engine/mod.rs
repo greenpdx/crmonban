@@ -132,6 +132,9 @@ pub struct EngineStats {
     pub events_per_second: f64,
     /// Worker utilization (0.0-1.0)
     pub worker_utilization: f64,
+    /// Panics contained on the packet path (each one dropped a packet or a
+    /// sweep instead of aborting the daemon — audit 4.2)
+    pub panics_caught: u64,
 }
 
 /// Main packet processing engine
@@ -291,7 +294,20 @@ impl PacketEngine {
                             }
                         }
 
-                        match capture.next_packet(0) {
+                        // Containment boundary: a parser panic on a crafted
+                        // frame costs that read, not the capture thread (and
+                        // with it the daemon's enforcement — audit 4.2). The
+                        // NFQUEUE message being read may be lost to its queue
+                        // slot; that is still strictly better than abort.
+                        let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || capture.next_packet(0),
+                        ))
+                        .unwrap_or_else(|_panic| {
+                            capture_stats.write().panics_caught += 1;
+                            crate::panic_guard::note_contained("engine-capture");
+                            Err(anyhow::anyhow!("panic while reading next packet"))
+                        });
+                        match next {
                             Ok(Some(packet)) => {
                                 {
                                     let mut cs = capture_stats.write();
@@ -394,9 +410,25 @@ impl PacketEngine {
                         return;
                     }
                 };
-                if let Err(e) = rt.block_on(pipeline.run(worker_config, pipeline_stats.clone())) {
-                    error!("Pipeline error: {}", e);
-                    *pipeline_state.write() = EngineState::Error;
+                // Last-resort boundary: the per-packet containment lives inside
+                // run(); this catches a panic in the loop machinery itself so
+                // the thread's death is recorded as an engine error instead of
+                // passing silently (the capture thread would otherwise keep
+                // queueing packets nobody verdicts).
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rt.block_on(pipeline.run(worker_config, pipeline_stats.clone()))
+                }));
+                match run {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!("Pipeline error: {}", e);
+                        *pipeline_state.write() = EngineState::Error;
+                    }
+                    Err(_panic) => {
+                        crate::panic_guard::note_contained("engine-pipeline-thread");
+                        error!("Pipeline thread panicked; packet engine stopped");
+                        *pipeline_state.write() = EngineState::Error;
+                    }
                 }
             })
             .map_err(|e| anyhow::anyhow!("failed to spawn pipeline thread: {}", e))?;

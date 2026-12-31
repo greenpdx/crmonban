@@ -384,6 +384,13 @@ impl DpiEngine {
 
     /// Process a packet from NFQUEUE
     pub fn process_packet(&mut self, data: &[u8]) -> (Verdict, Option<(IpAddr, Vec<ThreatMatch>)>) {
+        // Test-only trip wire for the panic-containment test below. Compiled
+        // out of every non-test build.
+        #[cfg(test)]
+        if data == b"__crmonban_panic__" {
+            panic!("test-injected dpi panic");
+        }
+
         // Parse the packet
         let packet = match SlicedPacket::from_ip(data) {
             Ok(p) => p,
@@ -579,6 +586,30 @@ fn feed_malware_obs(data: &[u8], tx: &mpsc::Sender<crate::malware_detect::Malwar
 }
 
 /// Start DPI processing loop
+/// Run the engine on one packet with panic containment: a panic inside
+/// inspection drops THIS packet (fail closed) instead of killing the DPI
+/// thread — after which the queue's bypass flag would fail open and nothing
+/// would be inspected until restart (audit 4.2). A contained panic poisons
+/// the engine mutex; the next packet recovers it through `into_inner`, which
+/// this path already used for exactly that case.
+fn inspect_contained(
+    engine: &std::sync::Mutex<DpiEngine>,
+    data: &[u8],
+) -> (Verdict, Option<(IpAddr, Vec<ThreatMatch>)>) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match engine.lock() {
+        Ok(mut engine) => engine.process_packet(data),
+        Err(poisoned) => {
+            // Recover from poisoned mutex
+            let mut engine = poisoned.into_inner();
+            engine.process_packet(data)
+        }
+    }))
+    .unwrap_or_else(|_panic| {
+        crate::panic_guard::note_contained("dpi");
+        (Verdict::Drop, None)
+    })
+}
+
 pub async fn start_dpi(
     config: DpiConfig,
     event_tx: mpsc::Sender<MonitorEvent>,
@@ -628,16 +659,7 @@ pub async fn start_dpi(
                         feed_malware_obs(data, tx);
                     }
 
-                    let (verdict, threat_info) = {
-                        match engine_clone.lock() {
-                            Ok(mut engine) => engine.process_packet(data),
-                            Err(poisoned) => {
-                                // Recover from poisoned mutex
-                                let mut engine = poisoned.into_inner();
-                                engine.process_packet(data)
-                            }
-                        }
-                    };
+                    let (verdict, threat_info) = inspect_contained(&engine_clone, data);
 
                     // Handle detected threats
                     if let Some((src_ip, threats)) = threat_info {
@@ -701,6 +723,28 @@ pub struct DpiStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_panic_in_inspection_drops_packet_and_engine_recovers() {
+        let config = DpiConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let engine = std::sync::Mutex::new(DpiEngine::new(config).unwrap());
+
+        // The trip wire in process_packet panics on this payload; the
+        // containment boundary must turn that into a DROP verdict for the
+        // packet, not an unwinding (or, in release, aborting) DPI thread.
+        let (verdict, info) = inspect_contained(&engine, b"__crmonban_panic__");
+        assert!(matches!(verdict, Verdict::Drop));
+        assert!(info.is_none());
+
+        // The panic poisoned the mutex. The next packet must still be
+        // inspected: recovery through into_inner, verdict from the engine.
+        let (verdict, info) = inspect_contained(&engine, b"not an ip packet");
+        assert!(matches!(verdict, Verdict::Accept));
+        assert!(info.is_none());
+    }
 
     #[test]
     fn test_sqli_detection() {

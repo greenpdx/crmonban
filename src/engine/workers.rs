@@ -766,6 +766,13 @@ impl WorkerThread {
     pub async fn process_full(&mut self, packet: Packet, config: &PipelineConfig) -> PacketAnalysis {
         let start = Instant::now();
 
+        // Test-only trip wire for the pipeline's panic-containment test.
+        // Compiled out of every non-test build.
+        #[cfg(test)]
+        if packet.payload() == b"__crmonban_panic__" {
+            panic!("test-injected worker panic");
+        }
+
         // Create PacketAnalysis - the data container passed between stages
         let mut analysis = PacketAnalysis::new(packet);
 
