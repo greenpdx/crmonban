@@ -832,7 +832,6 @@ impl SignatureEngine {
                     Some(packet.dst_ip()),
                     Some(packet.src_port()),
                     Some(packet.dst_port()),
-                    flow_state.to_server,
                 )
             {
                 continue;
@@ -1308,33 +1307,35 @@ impl SignatureEngine {
         dst_ip: Option<IpAddr>,
         src_port: Option<u16>,
         dst_port: Option<u16>,
-        to_server: bool,
     ) -> bool {
-        // Check source IP
-        if !self.ip_matches(&rule.src_ip, src_ip) {
-            return false;
-        }
+        // The arrow in a rule header is about the PACKET, not the flow: `->`
+        // means the rule's left side is the packet's source and its right side
+        // the packet's destination. Flow direction (client to server or back)
+        // is a separate test, done by `flow:to_server` / `flow:to_client` in
+        // `check_flow_direct`.
+        //
+        // This used to add `to_server` for `->`, which made every
+        // `-> ... flow:to_client` rule (the usual shape of a rule on a server
+        // response) impossible to match, and dropped plain `->` rules on any
+        // packet the flow state called "to client".
+        let forward = || {
+            self.ip_matches(&rule.src_ip, src_ip)
+                && self.ip_matches(&rule.dst_ip, dst_ip)
+                && self.port_matches(&rule.src_port, src_port)
+                && self.port_matches(&rule.dst_port, dst_port)
+        };
+        // Rule sides swapped against the packet.
+        let reverse = || {
+            self.ip_matches(&rule.src_ip, dst_ip)
+                && self.ip_matches(&rule.dst_ip, src_ip)
+                && self.port_matches(&rule.src_port, dst_port)
+                && self.port_matches(&rule.dst_port, src_port)
+        };
 
-        // Check destination IP
-        if !self.ip_matches(&rule.dst_ip, dst_ip) {
-            return false;
-        }
-
-        // Check source port
-        if !self.port_matches(&rule.src_port, src_port) {
-            return false;
-        }
-
-        // Check destination port
-        if !self.port_matches(&rule.dst_port, dst_port) {
-            return false;
-        }
-
-        // Check direction
         match rule.direction {
-            Direction::ToServer => to_server,
-            Direction::ToClient => !to_server,
-            Direction::Both => true,
+            Direction::ToServer => forward(),         // ->
+            Direction::ToClient => reverse(),         // <-
+            Direction::Both => forward() || reverse(), // <>
         }
     }
 
@@ -2271,6 +2272,87 @@ mod tests {
         let flow_state = FlowState { established: true, to_server: true };
         let matches = engine.match_packet(&pkt, &proto_ctx, &flow_state);
         assert_eq!(matches.len(), 1);
+    }
+
+    /// Parse rules from text, as they are written in rule files (which all use
+    /// `->`; `make_rule` above builds `<>` rules).
+    fn engine_from_text(rules: &[&str]) -> SignatureEngine {
+        let mut engine = SignatureEngine::new(SignatureConfig::default());
+        for r in rules {
+            engine.add_rule(crate::signatures::parser::parse_rule(r).expect("rule parses"));
+        }
+        engine.rebuild_prefilter();
+        engine
+    }
+
+    fn sids(matches: &[MatchResult]) -> Vec<u32> {
+        let mut v: Vec<u32> = matches.iter().map(|m| m.sid).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// `->` with `flow:to_client` is the usual shape of a rule on a server
+    /// response. It must match a server packet. It used to be impossible to
+    /// match: `->` demanded to_server while the flow option demanded the
+    /// opposite.
+    #[test]
+    fn arrow_rule_with_flow_to_client_matches_server_packet() {
+        let engine = engine_from_text(&[
+            r#"alert tcp any 80 -> any any (msg:"resp"; flow:established,to_client; content:"SRVTOKEN"; sid:7001; rev:1;)"#,
+        ]);
+        let ctx = ProtocolContext::None;
+
+        // Server (port 80) to client.
+        let pkt = make_tcp_packet("192.168.1.1", "10.0.0.1", 80, 40000, b"xx SRVTOKEN xx");
+        let to_client = FlowState { established: true, to_server: false };
+        assert_eq!(sids(&engine.match_packet(&pkt, &ctx, &to_client)), vec![7001]);
+
+        // The flow option still gates: same packet labelled to_server.
+        let to_server = FlowState { established: true, to_server: true };
+        assert!(engine.match_packet(&pkt, &ctx, &to_server).is_empty());
+    }
+
+    /// `->` is one-way: the rule's left side must be the packet's source.
+    #[test]
+    fn arrow_rule_is_one_way_on_addresses_and_ports() {
+        let engine = engine_from_text(&[
+            r#"alert tcp any any -> any 80 (msg:"req"; content:"TOKEN"; sid:7002; rev:1;)"#,
+        ]);
+        let ctx = ProtocolContext::None;
+        let state = FlowState { established: true, to_server: true };
+
+        // Client to port 80: matches.
+        let req = make_tcp_packet("10.0.0.1", "192.168.1.1", 40000, 80, b"TOKEN");
+        assert_eq!(sids(&engine.match_packet(&req, &ctx, &state)), vec![7002]);
+
+        // Reply from port 80: destination port is 40000, so no match.
+        let resp = make_tcp_packet("192.168.1.1", "10.0.0.1", 80, 40000, b"TOKEN");
+        assert!(engine.match_packet(&resp, &ctx, &state).is_empty());
+
+        // A plain `->` rule does not depend on the flow direction label.
+        let other = FlowState { established: true, to_server: false };
+        assert_eq!(sids(&engine.match_packet(&req, &ctx, &other)), vec![7002]);
+    }
+
+    /// `<>` matches either orientation, `<-` only the reversed one.
+    #[test]
+    fn bidirectional_and_reverse_arrows() {
+        let engine = engine_from_text(&[
+            r#"alert tcp any any <> any 80 (msg:"both"; content:"TOKEN"; sid:7003; rev:1;)"#,
+            r#"alert tcp any any <- any 80 (msg:"rev"; content:"TOKEN"; sid:7004; rev:1;)"#,
+        ]);
+        let ctx = ProtocolContext::None;
+        let state = FlowState { established: true, to_server: true };
+
+        let req = make_tcp_packet("10.0.0.1", "192.168.1.1", 40000, 80, b"TOKEN");
+        assert_eq!(sids(&engine.match_packet(&req, &ctx, &state)), vec![7003]);
+
+        let resp = make_tcp_packet("192.168.1.1", "10.0.0.1", 80, 40000, b"TOKEN");
+        assert_eq!(sids(&engine.match_packet(&resp, &ctx, &state)), vec![7003, 7004]);
+
+        // Neither port is 80.
+        let other = make_tcp_packet("10.0.0.1", "192.168.1.1", 40000, 8080, b"TOKEN");
+        assert!(engine.match_packet(&other, &ctx, &state).is_empty());
     }
 
     #[test]
