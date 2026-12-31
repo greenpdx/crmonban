@@ -111,12 +111,12 @@ impl SshParser {
 
         // Check for SSH binary packet (after version exchange)
         // SSH packets start with 4-byte length
-        if payload.len() >= 5 {
-            let length = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        if let Some(&[l0, l1, l2, l3, padding]) = payload.first_chunk::<5>() {
+            let length = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
             // Sanity check: length should be reasonable (< 256KB)
             if length > 0 && length < 262144 && payload.len() >= 5 {
                 // Check if padding length is valid
-                let padding_length = payload[4] as usize;
+                let padding_length = padding as usize;
                 if padding_length >= 4 && padding_length <= 255 {
                     return true;
                 }
@@ -137,7 +137,7 @@ impl SshParser {
         let line_end = payload.iter().position(|&b| b == b'\r' || b == b'\n')
             .unwrap_or(payload.len());
 
-        let version_line = std::str::from_utf8(&payload[..line_end]).ok()?;
+        let version_line = std::str::from_utf8(payload.get(..line_end)?).ok()?;
         let version_info = SshVersionInfo::parse(version_line)?;
 
         Some(SshEvent::VersionExchange {
@@ -160,8 +160,9 @@ impl SshParser {
         // byte[n2] random padding (n2 = padding_length)
         // byte[m]  mac (if mac enabled)
 
-        let packet_length = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-        let padding_length = payload[4] as usize;
+        let &[l0, l1, l2, l3, padding] = payload.first_chunk::<5>()?;
+        let packet_length = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+        let padding_length = padding as usize;
 
         // Validate lengths
         if packet_length < 2 || packet_length > 35000 {
@@ -175,15 +176,14 @@ impl SshParser {
         // payload_length counts the message-type byte, so it must be >= 1, and the
         // buffer must actually contain the whole payload. A crafted or truncated
         // SSH packet (constant on port-22 scans) can drive payload_length to 0 —
-        // then `payload[payload_offset]` is out of bounds and the slice below
-        // becomes `[6..5]` (start > end), both of which PANIC. Guard before
-        // indexing.
+        // then the message-type byte is out of bounds and the data range below
+        // becomes `6..5` (start > end). Guard before reading either.
         if payload_length == 0 || payload.len() < payload_offset + payload_length {
             return None;
         }
 
-        let msg_type = payload[payload_offset];
-        let msg_data = &payload[payload_offset + 1..payload_offset + payload_length];
+        let msg_type = *payload.get(payload_offset)?;
+        let msg_data = payload.get(payload_offset + 1..payload_offset + payload_length)?;
 
         self.parse_message(msg_type, msg_data)
     }
@@ -345,7 +345,7 @@ impl SshParser {
         let mut offset = 0;
         let _channel_id = self.read_u32(data, &mut offset)?;
         let request_type = self.read_string(data, &mut offset)?;
-        let _want_reply = if offset < data.len() { data[offset] != 0 } else { false };
+        let _want_reply = data.get(offset).is_some_and(|&b| b != 0);
         offset += 1;
 
         let (command, subsystem) = match request_type.as_str() {

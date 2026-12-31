@@ -7,6 +7,18 @@
 //! - TCP attacks (RST injection, session hijacking)
 //! - Land attack
 
+// Parked module (off by default): exempt from the packet-path lint wall in
+// layer234/mod.rs until it is wired and audited. See DEAD_CODE_INVENTORY.md.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented
+)]
+
 pub mod fragmentation;
 pub mod spoofing;
 pub mod icmp_attacks;

@@ -114,7 +114,7 @@ impl SemVer {
 
         // Extract extra suffix if present (after patch number)
         let extra = if parts.len() > 3 {
-            Some(parts[3..].join("."))
+            parts.get(3..).map(|rest| rest.join("."))
         } else {
             None
         };

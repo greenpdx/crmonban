@@ -3,6 +3,24 @@
 //! Uses Aho-Corasick for fast multi-pattern pre-filtering followed by
 //! full rule verification including PCRE, byte tests, and flow checks.
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
@@ -234,8 +252,10 @@ impl PatternMatcher {
                         fp.pattern.clone()
                     };
 
-                    if let Some(&idx) = pattern_map.get(&pattern) {
-                        pattern_to_rules[idx].push(rule.id);
+                    if let Some(rules_for_pattern) =
+                        pattern_map.get(&pattern).and_then(|&idx| pattern_to_rules.get_mut(idx))
+                    {
+                        rules_for_pattern.push(rule.id);
                     } else {
                         let idx = patterns.len();
                         pattern_map.insert(pattern.clone(), idx);
@@ -1081,7 +1101,7 @@ impl SignatureEngine {
             return None;
         }
 
-        let search_range = &buffer[search_start..search_end];
+        let search_range = buffer.get(search_start..search_end)?;
         let pattern = &cm.pattern;
 
         // Check if pattern can fit in search range
@@ -1110,15 +1130,17 @@ impl SignatureEngine {
         }
 
         // Use first byte to quickly scan
-        let first = needle[0];
+        let first = *needle.first()?;
+        let last_start = haystack.len().checked_sub(needle.len())?;
         let mut pos = 0;
 
-        while pos <= haystack.len() - needle.len() {
+        while pos <= last_start {
             // Find first byte
-            if let Some(offset) = haystack[pos..].iter().position(|&b| b == first) {
+            let tail = haystack.get(pos..).unwrap_or(&[]);
+            if let Some(offset) = tail.iter().position(|&b| b == first) {
                 let start = pos + offset;
-                if start + needle.len() <= haystack.len() {
-                    if &haystack[start..start + needle.len()] == needle {
+                if let Some(window) = haystack.get(start..start + needle.len()) {
+                    if window == needle {
                         return Some(start);
                     }
                 }
@@ -1140,21 +1162,23 @@ impl SignatureEngine {
             return None;
         }
 
-        let first_lower = needle[0].to_ascii_lowercase();
-        let first_upper = needle[0].to_ascii_uppercase();
+        let first = *needle.first()?;
+        let first_lower = first.to_ascii_lowercase();
+        let first_upper = first.to_ascii_uppercase();
+        let last_start = haystack.len().checked_sub(needle.len())?;
         let mut pos = 0;
 
-        while pos <= haystack.len() - needle.len() {
+        while pos <= last_start {
             // Find first byte (case-insensitive)
-            let found = haystack[pos..].iter().position(|&b| {
+            let found = haystack.get(pos..).unwrap_or(&[]).iter().position(|&b| {
                 b == first_lower || b == first_upper
             });
 
             if let Some(offset) = found {
                 let start = pos + offset;
-                if start + needle.len() <= haystack.len() {
+                if let Some(window) = haystack.get(start..start + needle.len()) {
                     // Check full pattern
-                    let matches = haystack[start..start + needle.len()]
+                    let matches = window
                         .iter()
                         .zip(needle.iter())
                         .all(|(&h, &n)| h.to_ascii_lowercase() == n.to_ascii_lowercase());
@@ -1587,7 +1611,7 @@ impl SignatureEngine {
         if n == 0 || n > 10 || start.checked_add(n)? > payload.len() {
             return None;
         }
-        let bytes = &payload[start..start + n];
+        let bytes = payload.get(start..start + n)?;
         let value = if string {
             let s = std::str::from_utf8(bytes).ok()?.trim();
             let radix = match base {

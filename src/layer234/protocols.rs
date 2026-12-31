@@ -40,9 +40,7 @@ impl ArpPacket {
     /// Parse ARP packet from raw bytes (after Ethernet header)
     /// ARP for IPv4 over Ethernet is 28 bytes
     pub fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 28 {
-            return None;
-        }
+        let data: &[u8; 28] = data.first_chunk()?;
 
         // Hardware type (2 bytes) - should be 1 for Ethernet
         let hw_type = u16::from_be_bytes([data[0], data[1]]);
@@ -145,35 +143,30 @@ impl DhcpPacket {
     /// Parse DHCP packet from UDP payload (ports 67/68)
     /// DHCP header is 236 bytes minimum, plus options
     pub fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 240 {  // 236 header + 4 magic cookie
-            return None;
-        }
+        let hdr: &[u8; 240] = data.first_chunk()?;  // 236 header + 4 magic cookie
 
-        let op = data[0];
+        let op = hdr[0];
 
         // Hardware type should be 1 (Ethernet)
-        if data[1] != 1 {
+        if hdr[1] != 1 {
             return None;
         }
 
         // Hardware address length should be 6
-        if data[2] != 6 {
+        if hdr[2] != 6 {
             return None;
         }
 
-        let transaction_id = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+        let transaction_id = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
 
-        let client_ip = Ipv4Addr::new(data[12], data[13], data[14], data[15]);
-        let your_ip = Ipv4Addr::new(data[16], data[17], data[18], data[19]);
-        let server_ip = Ipv4Addr::new(data[20], data[21], data[22], data[23]);
+        let client_ip = Ipv4Addr::new(hdr[12], hdr[13], hdr[14], hdr[15]);
+        let your_ip = Ipv4Addr::new(hdr[16], hdr[17], hdr[18], hdr[19]);
+        let server_ip = Ipv4Addr::new(hdr[20], hdr[21], hdr[22], hdr[23]);
 
-        let client_mac = [data[28], data[29], data[30], data[31], data[32], data[33]];
+        let client_mac = [hdr[28], hdr[29], hdr[30], hdr[31], hdr[32], hdr[33]];
 
         // Check magic cookie at offset 236
-        if data.len() < 240 {
-            return None;
-        }
-        let magic = u32::from_be_bytes([data[236], data[237], data[238], data[239]]);
+        let magic = u32::from_be_bytes([hdr[236], hdr[237], hdr[238], hdr[239]]);
         if magic != 0x63825363 {
             return None;  // Not a valid DHCP packet
         }
@@ -184,8 +177,7 @@ impl DhcpPacket {
         let mut requested_ip = None;
 
         let mut i = 240;
-        while i < data.len() {
-            let option = data[i];
+        while let Some(&option) = data.get(i) {
             if option == 255 {
                 break;  // End option
             }
@@ -194,30 +186,32 @@ impl DhcpPacket {
                 continue;
             }
 
-            if i + 1 >= data.len() {
+            let Some(&len) = data.get(i + 1) else {
                 break;
-            }
-            let len = data[i + 1] as usize;
-            if i + 2 + len > data.len() {
+            };
+            let len = len as usize;
+            let Some(value) = data.get(i + 2..i + 2 + len) else {
                 break;
-            }
+            };
 
             match option {
                 53 if len >= 1 => {
                     // DHCP Message Type
-                    message_type = DhcpMessageType::from(data[i + 2]);
+                    if let Some(&kind) = value.first() {
+                        message_type = DhcpMessageType::from(kind);
+                    }
                 }
                 54 if len >= 4 => {
                     // Server Identifier
-                    server_identifier = Some(Ipv4Addr::new(
-                        data[i + 2], data[i + 3], data[i + 4], data[i + 5]
-                    ));
+                    if let Some(&[a, b, c, d]) = value.first_chunk::<4>() {
+                        server_identifier = Some(Ipv4Addr::new(a, b, c, d));
+                    }
                 }
                 50 if len >= 4 => {
                     // Requested IP Address
-                    requested_ip = Some(Ipv4Addr::new(
-                        data[i + 2], data[i + 3], data[i + 4], data[i + 5]
-                    ));
+                    if let Some(&[a, b, c, d]) = value.first_chunk::<4>() {
+                        requested_ip = Some(Ipv4Addr::new(a, b, c, d));
+                    }
                 }
                 _ => {}
             }
@@ -289,22 +283,20 @@ impl Icmpv6Ra {
     /// ICMPv6 type 134
     pub fn parse(data: &[u8]) -> Option<Self> {
         // Minimum RA size: 8 bytes (type, code, checksum, cur_hop, flags, lifetime, times)
-        if data.len() < 16 {
-            return None;
-        }
+        let hdr: &[u8; 16] = data.first_chunk()?;
 
         // Check ICMPv6 type (134 = Router Advertisement)
-        if data[0] != 134 {
+        if hdr[0] != 134 {
             return None;
         }
 
-        let cur_hop_limit = data[4];
-        let flags = data[5];
+        let cur_hop_limit = hdr[4];
+        let flags = hdr[5];
         let managed_flag = (flags & 0x80) != 0;
         let other_flag = (flags & 0x40) != 0;
-        let router_lifetime = u16::from_be_bytes([data[6], data[7]]);
-        let reachable_time = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
-        let retrans_timer = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+        let router_lifetime = u16::from_be_bytes([hdr[6], hdr[7]]);
+        let reachable_time = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let retrans_timer = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
 
         let mut prefixes = Vec::new();
         let mut mtu = None;
@@ -312,58 +304,66 @@ impl Icmpv6Ra {
 
         // Parse options starting at offset 16
         let mut i = 16;
-        while i + 2 <= data.len() {
-            let opt_type = data[i];
-            let opt_len = data[i + 1] as usize * 8;  // Length in units of 8 bytes
+        while let Some(&[opt_type, units]) = data.get(i..).and_then(<[u8]>::first_chunk::<2>) {
+            let opt_len = units as usize * 8;  // Length in units of 8 bytes
 
-            if opt_len == 0 || i + opt_len > data.len() {
+            if opt_len == 0 {
                 break;
             }
+            let Some(opt) = data.get(i..i + opt_len) else {
+                break;
+            };
 
             match opt_type {
                 1 if opt_len >= 8 => {
-                    // Source Link-Layer Address
-                    source_link_addr = Some([
-                        data[i + 2], data[i + 3], data[i + 4],
-                        data[i + 5], data[i + 6], data[i + 7]
-                    ]);
+                    if let Some(o) = opt.first_chunk::<8>() {
+                        // Source Link-Layer Address
+                        source_link_addr = Some([
+                            o[2], o[3], o[4],
+                            o[5], o[6], o[7]
+                        ]);
+                    }
                 }
                 3 if opt_len >= 32 => {
-                    // Prefix Information
-                    let prefix_len = data[i + 2];
-                    let prefix_flags = data[i + 3];
-                    let valid_lifetime = u32::from_be_bytes([
-                        data[i + 4], data[i + 5], data[i + 6], data[i + 7]
-                    ]);
-                    let preferred_lifetime = u32::from_be_bytes([
-                        data[i + 8], data[i + 9], data[i + 10], data[i + 11]
-                    ]);
-                    // Skip reserved 4 bytes
-                    let prefix = Ipv6Addr::new(
-                        u16::from_be_bytes([data[i + 16], data[i + 17]]),
-                        u16::from_be_bytes([data[i + 18], data[i + 19]]),
-                        u16::from_be_bytes([data[i + 20], data[i + 21]]),
-                        u16::from_be_bytes([data[i + 22], data[i + 23]]),
-                        u16::from_be_bytes([data[i + 24], data[i + 25]]),
-                        u16::from_be_bytes([data[i + 26], data[i + 27]]),
-                        u16::from_be_bytes([data[i + 28], data[i + 29]]),
-                        u16::from_be_bytes([data[i + 30], data[i + 31]]),
-                    );
+                    if let Some(o) = opt.first_chunk::<32>() {
+                        // Prefix Information
+                        let prefix_len = o[2];
+                        let prefix_flags = o[3];
+                        let valid_lifetime = u32::from_be_bytes([
+                            o[4], o[5], o[6], o[7]
+                        ]);
+                        let preferred_lifetime = u32::from_be_bytes([
+                            o[8], o[9], o[10], o[11]
+                        ]);
+                        // Skip reserved 4 bytes
+                        let prefix = Ipv6Addr::new(
+                            u16::from_be_bytes([o[16], o[17]]),
+                            u16::from_be_bytes([o[18], o[19]]),
+                            u16::from_be_bytes([o[20], o[21]]),
+                            u16::from_be_bytes([o[22], o[23]]),
+                            u16::from_be_bytes([o[24], o[25]]),
+                            u16::from_be_bytes([o[26], o[27]]),
+                            u16::from_be_bytes([o[28], o[29]]),
+                            u16::from_be_bytes([o[30], o[31]]),
+                        );
 
-                    prefixes.push(Ipv6Prefix {
-                        prefix_len,
-                        on_link: (prefix_flags & 0x80) != 0,
-                        autonomous: (prefix_flags & 0x40) != 0,
-                        valid_lifetime,
-                        preferred_lifetime,
-                        prefix,
-                    });
+                        prefixes.push(Ipv6Prefix {
+                            prefix_len,
+                            on_link: (prefix_flags & 0x80) != 0,
+                            autonomous: (prefix_flags & 0x40) != 0,
+                            valid_lifetime,
+                            preferred_lifetime,
+                            prefix,
+                        });
+                    }
                 }
                 5 if opt_len >= 8 => {
-                    // MTU option
-                    mtu = Some(u32::from_be_bytes([
-                        data[i + 4], data[i + 5], data[i + 6], data[i + 7]
-                    ]));
+                    if let Some(o) = opt.first_chunk::<8>() {
+                        // MTU option
+                        mtu = Some(u32::from_be_bytes([
+                            o[4], o[5], o[6], o[7]
+                        ]));
+                    }
                 }
                 _ => {}
             }
@@ -410,9 +410,7 @@ pub struct VlanTag {
 impl VlanTag {
     /// Parse VLAN tag from 4 bytes (TPID + TCI)
     pub fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() < 4 {
-            return None;
-        }
+        let data: &[u8; 4] = data.first_chunk()?;
 
         let tpid = u16::from_be_bytes([data[0], data[1]]);
 
@@ -436,9 +434,7 @@ impl VlanTag {
 
 /// Check for VLAN hopping (double-tagged frame)
 pub fn detect_vlan_hopping(data: &[u8]) -> Option<(VlanTag, VlanTag)> {
-    if data.len() < 8 {
-        return None;
-    }
+    let data: &[u8; 8] = data.first_chunk()?;
 
     // First tag
     let outer = VlanTag::parse(&data[0..4])?;
@@ -465,7 +461,9 @@ pub fn calculate_entropy(data: &[u8]) -> f32 {
 
     let mut counts = [0u32; 256];
     for &byte in data {
-        counts[byte as usize] += 1;
+        if let Some(count) = counts.get_mut(usize::from(byte)) {
+            *count += 1;
+        }
     }
 
     let len = data.len() as f32;
@@ -495,21 +493,19 @@ pub struct IcmpTunnelMetrics {
 impl IcmpTunnelMetrics {
     /// Extract metrics from ICMP packet for tunnel detection
     pub fn from_icmp(data: &[u8]) -> Option<Self> {
-        if data.len() < 8 {
-            return None;
-        }
+        let hdr: &[u8; 8] = data.first_chunk()?;
 
-        let icmp_type = data[0];
+        let icmp_type = hdr[0];
         let is_echo = icmp_type == 8 || icmp_type == 0;
 
         if !is_echo {
             return None;  // Only analyze echo request/reply for tunneling
         }
 
-        let identifier = u16::from_be_bytes([data[4], data[5]]);
-        let sequence = u16::from_be_bytes([data[6], data[7]]);
+        let identifier = u16::from_be_bytes([hdr[4], hdr[5]]);
+        let sequence = u16::from_be_bytes([hdr[6], hdr[7]]);
 
-        let payload = &data[8..];
+        let payload = data.get(8..)?;
         let entropy = calculate_entropy(payload);
 
         Some(IcmpTunnelMetrics {

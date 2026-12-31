@@ -2,6 +2,24 @@
 //!
 //! Parses DNS queries and responses and matches Suricata rules.
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 pub mod types;
 pub mod state;
 pub mod parser;
@@ -77,8 +95,8 @@ impl ProtocolAnalyzer for DnsAnalyzer {
         // Check port
         if self.config.ports.contains(&port) {
             // Basic validation of DNS header
-            if payload.len() >= 12 {
-                let qdcount = u16::from_be_bytes([payload[4], payload[5]]);
+            if let Some(header) = payload.first_chunk::<12>() {
+                let qdcount = u16::from_be_bytes([header[4], header[5]]);
                 if qdcount <= 10 {
                     return true;
                 }

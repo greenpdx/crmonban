@@ -141,7 +141,7 @@ impl HttpParser {
         if let Some(start) = body_start {
             let body_text: String = text.lines().skip(start).collect::<Vec<_>>().join("\n");
             let max_body = self.config.max_request_body;
-            request.body = body_text.as_bytes()[..body_text.len().min(max_body)].to_vec();
+            request.body = body_text.bytes().take(max_body).collect();
         }
 
         Some(request)
@@ -198,7 +198,7 @@ impl HttpParser {
         if let Some(start) = body_start {
             let body_text: String = text.lines().skip(start).collect::<Vec<_>>().join("\n");
             let max_body = self.config.max_response_body;
-            response.body = body_text.as_bytes()[..body_text.len().min(max_body)].to_vec();
+            response.body = body_text.bytes().take(max_body).collect();
         }
 
         Some(response)

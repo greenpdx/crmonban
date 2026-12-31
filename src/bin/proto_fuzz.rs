@@ -1,8 +1,13 @@
-//! Adversarial fuzz of every protocol parser via the SAME entry the packet engine
-//! uses: `ProtocolDetector::analyze`. Feeds empty/short/truncated/structured/random
-//! packets at every protocol port (TCP+UDP) and asserts NO parser panics. Exits
-//! non-zero if any input panics. This guards the class of bug that crash-looped
-//! crmonban in production (a malformed SSH packet -> `payload[6..5]` slice panic).
+//! Adversarial fuzz of the packet path's parsers, each via the SAME entry the
+//! engine uses: `ProtocolDetector::analyze` (sections 1-4), the raw-bytes
+//! packet parsers `parse_ethernet_packet`/`parse_ip_packet`/layer234
+//! `parse_packet` (section 5), `DpiEngine::process_packet` (section 6) and the
+//! signature matcher's content/byte_test/byte_jump/isdataat evaluation
+//! (section 7). Feeds empty/short/truncated/structured/random inputs and
+//! asserts NOTHING panics; exits non-zero otherwise. This guards the class of
+//! bug that crash-looped crmonban in production (a malformed SSH packet ->
+//! `payload[6..5]` slice panic), now also fenced by the packet-path lint wall
+//! (audit fix 18).
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::panic::{self, AssertUnwindSafe};
@@ -183,6 +188,182 @@ fn main() {
         } else {
             let dp = udp_ports[rng.range(udp_ports.len())];
             record(fuzz_one(&det, IpProtocol::Udp, 40000, dp, &p), &mut total, &mut panics, &mut first);
+        }
+    }
+
+    // 5. raw-bytes packet parsers: the first code that touches wire bytes.
+    //    Structured base frames truncated at every offset and bit-flipped, plus
+    //    pure random bytes.
+    {
+        let mut catch = |name: &str, data: &[u8], f: &dyn Fn(&[u8])| {
+            let r = panic::catch_unwind(AssertUnwindSafe(|| f(data)));
+            record(
+                r.err().map(|_| {
+                    let head: Vec<u8> = data.iter().take(24).copied().collect();
+                    format!("{} panicked on {:02x?} (len {})", name, head, data.len())
+                }),
+                &mut total,
+                &mut panics,
+                &mut first,
+            );
+        };
+        let eth: &dyn Fn(&[u8]) = &|d| {
+            let _ = crmonban::core::parse_ethernet_packet(d, 1, "fuzz".to_string());
+        };
+        let ip: &dyn Fn(&[u8]) = &|d| {
+            let _ = crmonban::core::parse_ip_packet(d, 1, "fuzz".to_string());
+        };
+        let l234: &dyn Fn(&[u8]) = &|d| {
+            let _ = crmonban::layer234::parser::parse_packet(d, 0);
+        };
+
+        // Structured base: a real Ethernet+IPv4+TCP frame with payload.
+        let base = {
+            let builder = etherparse::PacketBuilder::ethernet2([2; 6], [4; 6])
+                .ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64)
+                .tcp(40000, 80, 1, 64240);
+            let payload = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+            let mut pkt = Vec::with_capacity(builder.size(payload.len()));
+            builder.write(&mut pkt, payload).expect("build base frame");
+            pkt
+        };
+        for cut in 0..=base.len() {
+            let d = &base[..cut];
+            catch("parse_ethernet_packet", d, eth);
+            catch("layer234 parse_packet", d, l234);
+            if cut >= 14 {
+                catch("parse_ip_packet", &d[14..], ip);
+            }
+        }
+        let mut rng = Rng(0xD1CEB00C0FFEE);
+        // Bit-flipped structured frames
+        for _ in 0..30_000u64 {
+            let mut d = base.clone();
+            for _ in 0..=rng.range(6) {
+                let i = rng.range(d.len());
+                d[i] ^= rng.byte().max(1);
+            }
+            catch("parse_ethernet_packet", &d, eth);
+            catch("layer234 parse_packet", &d, l234);
+            catch("parse_ip_packet", &d[14..], ip);
+        }
+        // Pure random bytes
+        for _ in 0..60_000u64 {
+            let len = rng.range(120);
+            let mut d = vec![0u8; len];
+            for b in d.iter_mut() {
+                *b = rng.byte();
+            }
+            catch("parse_ethernet_packet", &d, eth);
+            catch("parse_ip_packet", &d, ip);
+            catch("layer234 parse_packet", &d, l234);
+        }
+    }
+
+    // 6. DPI engine on raw IP packets: regexes + its own conn tracking and
+    //    TLS ClientHello walker, every detector on.
+    {
+        let config = crmonban::config::DpiConfig {
+            enabled: true,
+            detect_sqli: true,
+            detect_xss: true,
+            detect_cmdi: true,
+            detect_path_traversal: true,
+            detect_protocol_anomaly: true,
+            detect_shellcode: true,
+            action: "log".to_string(),
+            ..Default::default()
+        };
+        let mut engine = crmonban::dpi::DpiEngine::new(config).expect("dpi engine");
+        let base = {
+            let builder = etherparse::PacketBuilder::ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64)
+                .tcp(40000, 80, 1, 64240);
+            let payload = b"\x16\x03\x01\x00\x20\x01GET /?q=$(id) HTTP/1.1\r\n\r\n";
+            let mut pkt = Vec::with_capacity(builder.size(payload.len()));
+            builder.write(&mut pkt, payload).expect("build base ip packet");
+            pkt
+        };
+        let mut rng = Rng(0xFEEDFACE5EED);
+        let mut catch = |data: &[u8], engine: &mut crmonban::dpi::DpiEngine| {
+            let r = panic::catch_unwind(AssertUnwindSafe(|| {
+                let _ = engine.process_packet(data);
+            }));
+            record(
+                r.err().map(|_| {
+                    let head: Vec<u8> = data.iter().take(24).copied().collect();
+                    format!("DpiEngine panicked on {:02x?} (len {})", head, data.len())
+                }),
+                &mut total,
+                &mut panics,
+                &mut first,
+            );
+        };
+        for cut in 0..=base.len() {
+            catch(&base[..cut], &mut engine);
+        }
+        for _ in 0..40_000u64 {
+            let mut d = base.clone();
+            for _ in 0..=rng.range(6) {
+                let i = rng.range(d.len());
+                d[i] ^= rng.byte().max(1);
+            }
+            catch(&d, &mut engine);
+        }
+        for _ in 0..40_000u64 {
+            let len = rng.range(200);
+            let mut d = vec![0u8; len];
+            for b in d.iter_mut() {
+                *b = rng.byte();
+            }
+            catch(&d, &mut engine);
+        }
+    }
+
+    // 7. Signature matcher: content modifiers and the byte_test/byte_jump/
+    //    isdataat evaluators over adversarial payloads.
+    {
+        use crmonban::signatures::{FlowState, ProtocolContext, SignatureEngine};
+        let mut engine = SignatureEngine::new(crmonban::signatures::SignatureConfig::default());
+        let rules = [
+            r#"alert tcp any any -> any any (msg:"bt"; dsize:>3; byte_test:4,>,399,0; sid:9101; rev:1;)"#,
+            r#"alert tcp any any -> any any (msg:"btrel"; content:"LEN:"; byte_test:2,>,10,0,relative; sid:9102; rev:1;)"#,
+            r#"alert tcp any any -> any any (msg:"bj"; content:"HDR"; byte_jump:2,0,relative; content:"TAG"; within:8; sid:9103; rev:1;)"#,
+            r#"alert tcp any any -> any any (msg:"ida"; content:"END"; isdataat:!2,relative; sid:9104; rev:1;)"#,
+            r#"alert tcp any any -> any any (msg:"off"; content:"MID"; offset:4; depth:12; sid:9105; rev:1;)"#,
+            r#"alert tcp any any -> any any (msg:"dist"; content:"AA"; content:"BB"; distance:1; within:6; nocase; sid:9106; rev:1;)"#,
+        ];
+        for r in rules {
+            engine.add_rule(crmonban::signatures::parser::parse_rule(r).expect("fuzz rule parses"));
+        }
+        let flow_state = FlowState { established: true, to_server: true };
+        let mut rng = Rng(0xBADC0DECAFE);
+        for i in 0..60_000u64 {
+            let len = rng.range(160);
+            let mut p = vec![0u8; len];
+            for b in p.iter_mut() {
+                *b = rng.byte();
+            }
+            // Half the cases: seed the anchors so the relative evaluators run.
+            if i % 2 == 0 && p.len() > 8 {
+                let anchors: [&[u8]; 4] = [b"LEN:", b"HDR", b"END", b"MID"];
+                let a = anchors[rng.range(anchors.len())];
+                let at = rng.range(p.len() - a.len().min(p.len()) + 1);
+                let n = a.len().min(p.len() - at);
+                p[at..at + n].copy_from_slice(&a[..n]);
+            }
+            let pkt = mk(IpProtocol::Tcp, 40000, 80, &p);
+            let r = panic::catch_unwind(AssertUnwindSafe(|| {
+                let _ = engine.match_packet(&pkt, &ProtocolContext::None, &flow_state);
+            }));
+            record(
+                r.err().map(|_| {
+                    let head: Vec<u8> = p.iter().take(24).copied().collect();
+                    format!("SignatureEngine panicked on {:02x?} (len {})", head, p.len())
+                }),
+                &mut total,
+                &mut panics,
+                &mut first,
+            );
         }
     }
 

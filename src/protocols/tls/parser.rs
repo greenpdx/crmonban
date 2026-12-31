@@ -11,6 +11,12 @@ use super::types::*;
 use super::state::TlsState;
 use super::match_::TlsMatcher;
 
+/// Big-endian u16 at `at`, or None if the slice ends before it.
+fn be16(data: &[u8], at: usize) -> Option<u16> {
+    let bytes = data.get(at..)?.get(..2)?;
+    <[u8; 2]>::try_from(bytes).ok().map(u16::from_be_bytes)
+}
+
 /// TLS config
 #[derive(Debug, Clone)]
 pub struct TlsConfig {
@@ -50,56 +56,53 @@ impl TlsParser {
     }
 
     fn parse_record<'a>(&self, payload: &'a [u8]) -> Option<(TlsRecordType, TlsVersion, &'a [u8])> {
-        if payload.len() < 5 { return None; }
-        let record_type = TlsRecordType::from(payload[0]);
-        let version = TlsVersion(u16::from_be_bytes([payload[1], payload[2]]));
-        let length = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-        if payload.len() < 5 + length { return None; }
-        Some((record_type, version, &payload[5..5 + length]))
+        let [content_type, ver_hi, ver_lo, len_hi, len_lo, ref body @ ..] = *payload else { return None; };
+        let record_type = TlsRecordType::from(content_type);
+        let version = TlsVersion(u16::from_be_bytes([ver_hi, ver_lo]));
+        let length = u16::from_be_bytes([len_hi, len_lo]) as usize;
+        Some((record_type, version, body.get(..length)?))
     }
 
     pub fn parse_client_hello(&self, data: &[u8]) -> Option<TlsHandshake> {
         if data.len() < 38 { return None; }
-        let handshake_type = TlsHandshakeType::from(data[0]);
+        let handshake_type = TlsHandshakeType::from(*data.first()?);
         if handshake_type != TlsHandshakeType::ClientHello { return None; }
 
         let mut handshake = TlsHandshake::default();
-        handshake.version = TlsVersion(u16::from_be_bytes([data[4], data[5]]));
+        handshake.version = TlsVersion(be16(data, 4)?);
 
         let mut offset = 38;
-        if offset >= data.len() { return Some(handshake); }
-        let session_id_len = data[offset] as usize;
+        let Some(&session_id_len) = data.get(offset) else { return Some(handshake); };
+        let session_id_len = session_id_len as usize;
         offset += 1 + session_id_len;
 
-        if offset + 2 > data.len() { return Some(handshake); }
-        let cipher_suites_len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
+        let Some(cipher_suites_len) = be16(data, offset) else { return Some(handshake); };
+        let cipher_suites_len = cipher_suites_len as usize;
         offset += 2;
 
         if offset + cipher_suites_len > data.len() { return Some(handshake); }
         for i in (0..cipher_suites_len).step_by(2) {
-            if offset + i + 1 >= data.len() { break; }
-            let suite = u16::from_be_bytes([data[offset + i], data[offset + i + 1]]);
+            let Some(suite) = be16(data, offset + i) else { break; };
             if !Self::is_grease(suite) { handshake.cipher_suites.push(suite); }
         }
         offset += cipher_suites_len;
 
-        if offset >= data.len() { return Some(handshake); }
-        let compression_len = data[offset] as usize;
+        let Some(&compression_len) = data.get(offset) else { return Some(handshake); };
+        let compression_len = compression_len as usize;
         offset += 1 + compression_len;
 
-        if offset + 2 > data.len() { return Some(handshake); }
-        let extensions_len = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
+        let Some(extensions_len) = be16(data, offset) else { return Some(handshake); };
+        let extensions_len = extensions_len as usize;
         offset += 2;
 
         let extensions_end = offset + extensions_len;
         while offset + 4 <= extensions_end && offset + 4 <= data.len() {
-            let ext_type = u16::from_be_bytes([data[offset], data[offset + 1]]);
-            let ext_len = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+            let (Some(ext_type), Some(ext_len)) = (be16(data, offset), be16(data, offset + 2)) else { break; };
+            let ext_len = ext_len as usize;
             offset += 4;
-            if offset + ext_len > data.len() { break; }
+            let Some(ext_data) = data.get(offset..offset + ext_len) else { break; };
             if !Self::is_grease(ext_type) { handshake.extensions.push(ext_type); }
 
-            let ext_data = &data[offset..offset + ext_len];
             match ext_type {
                 0 => handshake.sni = self.parse_sni(ext_data),
                 10 => handshake.supported_groups = self.parse_groups(ext_data),
@@ -117,40 +120,34 @@ impl TlsParser {
     }
 
     fn parse_sni(&self, data: &[u8]) -> Option<String> {
-        if data.len() < 5 { return None; }
-        let name_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-        if data.len() < 5 + name_len { return None; }
-        String::from_utf8(data[5..5 + name_len].to_vec()).ok()
+        let [_, _, _, len_hi, len_lo, ref rest @ ..] = *data else { return None; };
+        let name_len = u16::from_be_bytes([len_hi, len_lo]) as usize;
+        String::from_utf8(rest.get(..name_len)?.to_vec()).ok()
     }
 
     fn parse_groups(&self, data: &[u8]) -> Vec<u16> {
         let mut groups = Vec::new();
-        if data.len() < 2 { return groups; }
-        let len = u16::from_be_bytes([data[0], data[1]]) as usize;
+        let Some(len) = be16(data, 0) else { return groups; };
+        let len = len as usize;
         for i in (2..2 + len).step_by(2) {
-            if i + 1 < data.len() {
-                let g = u16::from_be_bytes([data[i], data[i + 1]]);
-                if !Self::is_grease(g) { groups.push(g); }
-            }
+            let Some(g) = be16(data, i) else { continue; };
+            if !Self::is_grease(g) { groups.push(g); }
         }
         groups
     }
 
     fn parse_formats(&self, data: &[u8]) -> Vec<u8> {
-        if data.is_empty() { return Vec::new(); }
-        let len = data[0] as usize;
-        data[1..].iter().take(len).copied().collect()
+        let Some((&len, rest)) = data.split_first() else { return Vec::new(); };
+        rest.iter().take(len as usize).copied().collect()
     }
 
     fn parse_versions(&self, data: &[u8]) -> Vec<u16> {
         let mut versions = Vec::new();
-        if data.is_empty() { return versions; }
-        let len = data[0] as usize;
+        let Some(&len) = data.first() else { return versions; };
+        let len = len as usize;
         for i in (1..1 + len).step_by(2) {
-            if i + 1 < data.len() {
-                let v = u16::from_be_bytes([data[i], data[i + 1]]);
-                if !Self::is_grease(v) { versions.push(v); }
-            }
+            let Some(v) = be16(data, i) else { continue; };
+            if !Self::is_grease(v) { versions.push(v); }
         }
         versions
     }
@@ -180,9 +177,8 @@ impl ProtocolParser for TlsParser {
     fn default_udp_ports(&self) -> &'static [u16] { &[] }
 
     fn probe(&self, payload: &[u8], _direction: Direction) -> u8 {
-        if payload.len() >= 5 {
-            let record_type = payload[0];
-            let version = u16::from_be_bytes([payload[1], payload[2]]);
+        if let [record_type, ver_hi, ver_lo, _, _, ..] = *payload {
+            let version = u16::from_be_bytes([ver_hi, ver_lo]);
             if record_type == 22 && version >= 0x0300 && version <= 0x0304 { return 100; }
         }
         0
@@ -198,11 +194,14 @@ impl ProtocolParser for TlsParser {
             None => return ParseResult::NotThisProtocol,
         };
 
-        if record_type != TlsRecordType::Handshake || record_data.is_empty() {
+        if record_type != TlsRecordType::Handshake {
             return ParseResult::Incomplete;
         }
+        let Some(&msg_type) = record_data.first() else {
+            return ParseResult::Incomplete;
+        };
 
-        let handshake_type = TlsHandshakeType::from(record_data[0]);
+        let handshake_type = TlsHandshakeType::from(msg_type);
         let is_client = matches!(analysis.packet.direction, Direction::ToServer);
 
         if handshake_type == TlsHandshakeType::ClientHello && is_client {

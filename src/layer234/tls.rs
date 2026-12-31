@@ -58,27 +58,31 @@ pub struct ClientHelloInfo {
     pub ja3_extension_count: u16,
 }
 
+/// Big-endian u16 at `at`, or None if the slice ends before it.
+fn be16(data: &[u8], at: usize) -> Option<u16> {
+    let bytes = data.get(at..)?.get(..2)?;
+    <[u8; 2]>::try_from(bytes).ok().map(u16::from_be_bytes)
+}
+
 /// Parse TLS record from TCP payload
 pub fn parse_tls(payload: &[u8]) -> Option<TlsInfo> {
-    if payload.len() < 5 {
+    let [content_type, ver_hi, ver_lo, len_hi, len_lo, ref handshake_data @ ..] = *payload else {
         return None;
-    }
-
-    let content_type = payload[0];
+    };
 
     // Check if this looks like a TLS record
     if !matches!(content_type, TLS_HANDSHAKE | TLS_CHANGE_CIPHER_SPEC | TLS_ALERT | TLS_APPLICATION_DATA) {
         return None;
     }
 
-    let version = u16::from_be_bytes([payload[1], payload[2]]);
+    let version = u16::from_be_bytes([ver_hi, ver_lo]);
 
     // Valid TLS versions: 0x0300 (SSL 3.0) through 0x0304 (TLS 1.3)
     if !(0x0300..=0x0304).contains(&version) && version != 0x0301 {
         return None;
     }
 
-    let record_length = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+    let record_length = u16::from_be_bytes([len_hi, len_lo]) as usize;
 
     // Sanity check on length
     if record_length > 16384 + 2048 || payload.len() < 5 + record_length.min(payload.len() - 5) {
@@ -96,11 +100,10 @@ pub fn parse_tls(payload: &[u8]) -> Option<TlsInfo> {
 
     // Parse handshake if present
     if content_type == TLS_HANDSHAKE && payload.len() > 5 {
-        let handshake_data = &payload[5..];
-        if !handshake_data.is_empty() {
-            info.handshake_type = Some(handshake_data[0]);
+        if let Some(&msg_type) = handshake_data.first() {
+            info.handshake_type = Some(msg_type);
 
-            if handshake_data[0] == HANDSHAKE_CLIENT_HELLO {
+            if msg_type == HANDSHAKE_CLIENT_HELLO {
                 info.client_hello = parse_client_hello(handshake_data);
 
                 // Detect potential TLS probe/scan
@@ -124,55 +127,43 @@ fn parse_client_hello(data: &[u8]) -> Option<ClientHelloInfo> {
     let mut pos = 4;
 
     // Client version (2 bytes)
-    if pos + 2 > data.len() {
-        return None;
-    }
-    let client_version = u16::from_be_bytes([data[pos], data[pos + 1]]);
+    let client_version = be16(data, pos)?;
     pos += 2;
 
     // Random (32 bytes)
     pos += 32;
 
     // Session ID
-    if pos >= data.len() {
-        return None;
-    }
-    let session_id_len = data[pos] as usize;
+    let session_id_len = *data.get(pos)? as usize;
     pos += 1 + session_id_len;
 
     // Cipher suites
-    if pos + 2 > data.len() {
-        return None;
-    }
-    let cipher_suites_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    let cipher_suites_len = be16(data, pos)? as usize;
     pos += 2;
 
     let cipher_suite_count = (cipher_suites_len / 2) as u16;
 
     // Check for GREASE in cipher suites
     let mut has_grease = false;
-    let cipher_data = &data[pos..pos.min(data.len())];
+    let cipher_data = data.get(pos..pos.min(data.len()))?;
     for i in (0..cipher_suites_len.min(cipher_data.len())).step_by(2) {
-        if i + 1 < cipher_data.len() {
-            let suite = u16::from_be_bytes([cipher_data[i], cipher_data[i + 1]]);
-            if is_grease_value(suite) {
-                has_grease = true;
-                break;
-            }
+        let Some(suite) = be16(cipher_data, i) else {
+            continue;
+        };
+        if is_grease_value(suite) {
+            has_grease = true;
+            break;
         }
     }
 
     pos += cipher_suites_len;
 
     // Compression methods
-    if pos >= data.len() {
-        return None;
-    }
-    let compression_len = data[pos] as usize;
+    let compression_len = *data.get(pos)? as usize;
     pos += 1 + compression_len;
 
     // Extensions
-    if pos + 2 > data.len() {
+    let Some(extensions_len) = be16(data, pos) else {
         return Some(ClientHelloInfo {
             client_version,
             sni: None,
@@ -184,9 +175,8 @@ fn parse_client_hello(data: &[u8]) -> Option<ClientHelloInfo> {
             ja3_cipher_count: cipher_suite_count,
             ja3_extension_count: 0,
         });
-    }
-
-    let extensions_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    };
+    let extensions_len = extensions_len as usize;
     pos += 2;
 
     let mut info = ClientHelloInfo {
@@ -204,22 +194,24 @@ fn parse_client_hello(data: &[u8]) -> Option<ClientHelloInfo> {
     // Parse extensions
     let ext_end = pos + extensions_len.min(data.len() - pos);
     while pos + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
-        let ext_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        let (Some(ext_type), Some(ext_len)) = (be16(data, pos), be16(data, pos + 2)) else {
+            break;
+        };
+        let ext_len = ext_len as usize;
         pos += 4;
 
         info.extension_count += 1;
 
-        if pos + ext_len > data.len() {
+        let Some(ext_data) = data.get(pos..pos + ext_len) else {
             break;
-        }
+        };
 
         match ext_type {
             EXT_SERVER_NAME => {
-                info.sni = parse_sni(&data[pos..pos + ext_len]);
+                info.sni = parse_sni(ext_data);
             }
             EXT_SUPPORTED_VERSIONS => {
-                info.supported_versions = parse_supported_versions(&data[pos..pos + ext_len]);
+                info.supported_versions = parse_supported_versions(ext_data);
             }
             _ => {}
         }
@@ -234,27 +226,21 @@ fn parse_client_hello(data: &[u8]) -> Option<ClientHelloInfo> {
 
 /// Parse SNI extension
 fn parse_sni(data: &[u8]) -> Option<String> {
-    if data.len() < 5 {
+    // SNI list length (2 bytes), name type (1 byte), name length (2 bytes)
+    let [_, _, name_type, len_hi, len_lo, ref rest @ ..] = *data else {
         return None;
-    }
+    };
 
-    // SNI list length (2 bytes)
-    let _list_len = u16::from_be_bytes([data[0], data[1]]);
-
-    // Name type (1 byte) - should be 0x00 for hostname
-    if data[2] != 0x00 {
+    // Name type - should be 0x00 for hostname
+    if name_type != 0x00 {
         return None;
     }
 
     // Name length (2 bytes)
-    let name_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-
-    if data.len() < 5 + name_len {
-        return None;
-    }
+    let name_len = u16::from_be_bytes([len_hi, len_lo]) as usize;
 
     // Extract hostname
-    str::from_utf8(&data[5..5 + name_len])
+    str::from_utf8(rest.get(..name_len)?)
         .ok()
         .map(|s| s.to_lowercase())
 }
@@ -263,15 +249,16 @@ fn parse_sni(data: &[u8]) -> Option<String> {
 fn parse_supported_versions(data: &[u8]) -> Vec<u16> {
     let mut versions = Vec::new();
 
-    if data.is_empty() {
+    let Some(&len) = data.first() else {
         return versions;
-    }
-
-    let len = data[0] as usize;
+    };
+    let len = len as usize;
     let mut pos = 1;
 
-    while pos + 2 <= data.len() && pos < 1 + len {
-        let version = u16::from_be_bytes([data[pos], data[pos + 1]]);
+    while pos < 1 + len {
+        let Some(version) = be16(data, pos) else {
+            break;
+        };
         if !is_grease_value(version) {
             versions.push(version);
         }

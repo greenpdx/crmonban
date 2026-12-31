@@ -21,6 +21,24 @@
 //! Stage order is configurable via PipelineConfig::stage_order.
 //! Each stage has pass_count and marked_count counters for debugging.
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -220,9 +238,9 @@ fn build_sig_http_context(payload: &[u8]) -> ProtocolContext {
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .unwrap_or(payload.len());
-    let head = &payload[..head_end];
+    let head = payload.get(..head_end).unwrap_or(payload);
     let nl = head.iter().position(|&b| b == b'\n').unwrap_or(head.len());
-    let request_line = trim_cr(&head[..nl]);
+    let request_line = trim_cr(head.get(..nl).unwrap_or(head));
 
     let mut parts = request_line.splitn(3, |&b| b == b' ');
     let method = parts.next().unwrap_or(&[]);
@@ -231,7 +249,7 @@ fn build_sig_http_context(payload: &[u8]) -> ProtocolContext {
         return ProtocolContext::None;
     }
 
-    let headers: &[u8] = if nl < head.len() { &head[nl + 1..] } else { &[] };
+    let headers: &[u8] = head.get(nl + 1..).unwrap_or(&[]);
     ProtocolContext::Http(HttpContext {
         uri: Some(uri.to_vec()),
         method: Some(method.to_vec()),
@@ -304,14 +322,13 @@ fn wire_text_prefix(s: &str, max_bytes: usize) -> String {
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    s[..end].escape_debug().to_string()
+    s.get(..end).unwrap_or(s).escape_debug().to_string()
 }
 
 fn trim_cr(line: &[u8]) -> &[u8] {
-    if line.last() == Some(&b'\r') {
-        &line[..line.len() - 1]
-    } else {
-        line
+    match line.split_last() {
+        Some((&b'\r', rest)) => rest,
+        _ => line,
     }
 }
 
@@ -327,13 +344,13 @@ fn is_http_method(m: &[u8]) -> bool {
 fn header_value(headers: &[u8], name_lower: &[u8]) -> Option<Vec<u8>> {
     for line in headers.split(|&b| b == b'\n') {
         let line = trim_cr(line);
-        if line.len() > name_lower.len()
-            && line[..name_lower.len()].eq_ignore_ascii_case(name_lower)
-        {
-            let v = line[name_lower.len()..]
+        let n = name_lower.len();
+        if line.len() > n && line.get(..n).is_some_and(|p| p.eq_ignore_ascii_case(name_lower)) {
+            let rest = line.get(n..).unwrap_or(&[]);
+            let v = rest
                 .iter()
                 .position(|&b| b != b' ')
-                .map(|s| &line[name_lower.len() + s..])
+                .and_then(|s| rest.get(s..))
                 .unwrap_or(&[]);
             return Some(v.to_vec());
         }
@@ -380,9 +397,9 @@ fn normalize_uri(uri: &str) -> String {
     let b = uri.as_bytes();
     let mut out = String::with_capacity(b.len());
     let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'%' if i + 2 < b.len() => match (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'%' => match (b.get(i + 1).copied().and_then(hex_val), b.get(i + 2).copied().and_then(hex_val)) {
                 (Some(h), Some(l)) => {
                     out.push((h * 16 + l) as char);
                     i += 3;
@@ -511,6 +528,9 @@ fn detect_web_attack(s: &str) -> Option<(DetectionType, &'static str)> {
 
 impl WorkerThread {
     /// Create a new worker thread
+    // Init-time only (engine startup): a detector that cannot be built must
+    // fail loud here, never per packet.
+    #[allow(clippy::expect_used)]
     pub fn new(config: WorkerConfig) -> Self {
         // Stage 3: load signatures from the configured dir, or a known fallback.
         let signature_engine = load_signature_engine(config.rules_dir.as_deref());
@@ -1420,8 +1440,10 @@ impl WorkerThread {
             // There is no packet to judge, only the window's findings. Give the
             // analyzer a carrier with the right addresses so its confidence,
             // severity and per-source threshold rules apply unchanged.
-            let carrier =
-                Packet::new(0, src_ip, events[0].dst_ip, crate::core::IpProtocol::Tcp, "");
+            let Some(first_dst) = events.first().map(|ev| ev.dst_ip) else {
+                continue; // unreachable: order holds exactly by_source's keys
+            };
+            let carrier = Packet::new(0, src_ip, first_dst, crate::core::IpProtocol::Tcp, "");
             let mut analysis = PacketAnalysis::new(carrier);
             for event in events {
                 analysis.add_event(event);
@@ -1563,10 +1585,22 @@ impl WorkerPool {
         }
     }
 
+    // WorkerPool::new always builds exactly one worker, so worker 0 exists;
+    // these two helpers hold the only indexing that relies on that invariant.
+    #[allow(clippy::indexing_slicing)]
+    fn first_worker(&self) -> &WorkerThread {
+        &self.workers[0]
+    }
+
+    #[allow(clippy::indexing_slicing)]
+    fn first_worker_mut(&mut self) -> &mut WorkerThread {
+        &mut self.workers[0]
+    }
+
     /// Shared "normal" traffic baseline (Phase 2b). Single-worker today; returns
     /// worker 0's model (multi-worker sharing is a follow-up).
     pub fn normal_model(&self) -> Arc<RwLock<Baseline>> {
-        self.workers[0].normal_model()
+        self.first_worker().normal_model()
     }
 
     /// Process a packet through the detection pipeline
@@ -1576,9 +1610,7 @@ impl WorkerPool {
     pub async fn process(&mut self, packet: Packet, config: &PipelineConfig) -> Vec<DetectionEvent> {
         // Future: distribute by flow hash to maintain flow affinity
         // let worker_idx = packet.flow_hash() % self.workers.len();
-        let worker_idx = 0;
-
-        let events = self.workers[worker_idx].process(packet, config).await;
+        let events = self.first_worker_mut().process(packet, config).await;
 
         self.packets_processed.fetch_add(1, Ordering::Relaxed);
         self.events_generated.fetch_add(events.len() as u64, Ordering::Relaxed);
@@ -1591,8 +1623,7 @@ impl WorkerPool {
     /// Returns the PacketAnalysis with verdict and all events, useful when
     /// you need to check the verdict for blocking decisions.
     pub async fn process_full(&mut self, packet: Packet, config: &PipelineConfig) -> PacketAnalysis {
-        let worker_idx = 0;
-        let analysis = self.workers[worker_idx].process_full(packet, config).await;
+        let analysis = self.first_worker_mut().process_full(packet, config).await;
 
         self.packets_processed.fetch_add(1, Ordering::Relaxed);
         self.events_generated.fetch_add(analysis.event_count() as u64, Ordering::Relaxed);
@@ -1633,13 +1664,13 @@ impl WorkerPool {
     pub fn stage_metrics(&self) -> &PipelineMetrics {
         // Return metrics from first worker
         // Future: aggregate across all workers
-        self.workers[0].stage_metrics()
+        self.first_worker().stage_metrics()
     }
 
     /// Get profiling snapshot (from first worker)
     #[cfg(feature = "profiling")]
     pub fn profile_snapshot(&self) -> PipelineProfileSnapshot {
-        self.workers[0].profile_snapshot()
+        self.first_worker().profile_snapshot()
     }
 
     /// Close the open layer 2-4 detection windows on every worker and return

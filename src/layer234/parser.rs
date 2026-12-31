@@ -86,11 +86,13 @@ fn parse_sliced_packet(
     let tcp_payload: Option<Vec<u8>> = if let Some(TransportSlice::Tcp(tcp)) = &sliced.transport {
         if let Some(ip_payload) = sliced.ip_payload() {
             let tcp_header_len = tcp.slice().len();
-            if ip_payload.payload.len() > tcp_header_len {
-                Some(ip_payload.payload[tcp_header_len..].to_vec())
-            } else {
-                Some(Vec::new())
-            }
+            Some(
+                ip_payload
+                    .payload
+                    .get(tcp_header_len..)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default(),
+            )
         } else {
             Some(Vec::new())
         }
@@ -135,11 +137,11 @@ fn parse_sliced_packet(
         Some(TransportSlice::Udp(udp)) => {
             let payload = if let Some(ip_payload) = sliced.ip_payload() {
                 let udp_header_len = 8; // UDP header is always 8 bytes
-                if ip_payload.payload.len() > udp_header_len {
-                    ip_payload.payload[udp_header_len..].to_vec()
-                } else {
-                    Vec::new()
-                }
+                ip_payload
+                    .payload
+                    .get(udp_header_len..)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };

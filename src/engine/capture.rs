@@ -5,6 +5,24 @@
 //! - AF_PACKET (raw socket via libpcap)
 //! - PCAP file replay
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -550,8 +568,8 @@ impl PacketCapture for DummyCapture {
 
         // Generate a dummy packet periodically
         if self.counter % 100 == 0 {
-            let src_ip: IpAddr = "192.168.1.100".parse().unwrap();
-            let dst_ip: IpAddr = "10.0.0.1".parse().unwrap();
+            let src_ip = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 100));
+            let dst_ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
 
             let mut packet = Packet::new(packet_id, src_ip, dst_ip, IpProtocol::Tcp, "lo");
             // Set ports via the TCP layer

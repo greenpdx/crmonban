@@ -7,6 +7,24 @@
 //!
 //! App protocol detection is NOT done here - that belongs in the Protocol Analysis stage.
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 use std::net::IpAddr;
 use etherparse::SlicedPacket;
 
@@ -144,10 +162,9 @@ pub fn parse_transport(sliced: &SlicedPacket<'_>) -> TransportInfo {
         Some(etherparse::TransportSlice::Icmpv4(icmp)) => {
             // Extract ICMP type and code from the slice bytes
             let bytes = icmp.slice();
-            let (icmp_type, icmp_code) = if bytes.len() >= 2 {
-                (bytes[0], bytes[1])
-            } else {
-                (0, 0)
+            let (icmp_type, icmp_code) = match bytes.first_chunk::<2>() {
+                Some(&[t, c]) => (t, c),
+                None => (0, 0),
             };
             TransportInfo {
                 src_port: 0,
@@ -164,10 +181,9 @@ pub fn parse_transport(sliced: &SlicedPacket<'_>) -> TransportInfo {
         Some(etherparse::TransportSlice::Icmpv6(icmp)) => {
             // Extract ICMPv6 type and code from the slice bytes
             let bytes = icmp.slice();
-            let (icmp_type, icmp_code) = if bytes.len() >= 2 {
-                (bytes[0], bytes[1])
-            } else {
-                (0, 0)
+            let (icmp_type, icmp_code) = match bytes.first_chunk::<2>() {
+                Some(&[t, c]) => (t, c),
+                None => (0, 0),
             };
             TransportInfo {
                 src_port: 0,
@@ -256,10 +272,9 @@ fn build_layer4(sliced: &SlicedPacket<'_>, protocol: IpProtocol) -> Layer4 {
         }
         Some(etherparse::TransportSlice::Icmpv4(icmp)) => {
             let bytes = icmp.slice();
-            let (icmp_type, icmp_code) = if bytes.len() >= 2 {
-                (bytes[0], bytes[1])
-            } else {
-                (0, 0)
+            let (icmp_type, icmp_code) = match bytes.first_chunk::<2>() {
+                Some(&[t, c]) => (t, c),
+                None => (0, 0),
             };
             Layer4::Icmp(IcmpInfo {
                 icmp_type,
@@ -269,10 +284,9 @@ fn build_layer4(sliced: &SlicedPacket<'_>, protocol: IpProtocol) -> Layer4 {
         }
         Some(etherparse::TransportSlice::Icmpv6(icmp)) => {
             let bytes = icmp.slice();
-            let (icmp_type, icmp_code) = if bytes.len() >= 2 {
-                (bytes[0], bytes[1])
-            } else {
-                (0, 0)
+            let (icmp_type, icmp_code) = match bytes.first_chunk::<2>() {
+                Some(&[t, c]) => (t, c),
+                None => (0, 0),
             };
             Layer4::Icmpv6(Icmpv6Info {
                 icmp_type,
@@ -338,11 +352,7 @@ pub fn parse_ip_packet(
     interface: String,
 ) -> Option<Packet> {
     // Determine IP version
-    if data.is_empty() {
-        return None;
-    }
-
-    let version = (data[0] >> 4) & 0x0f;
+    let version = (data.first()? >> 4) & 0x0f;
     if version != 4 && version != 6 {
         return None;
     }

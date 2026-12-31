@@ -1,5 +1,23 @@
 //! TLS protocol analyzer with JA3/JA3S fingerprinting
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 pub mod types;
 pub mod state;
 pub mod parser;
@@ -56,9 +74,8 @@ impl ProtocolAnalyzer for TlsAnalyzer {
 
     fn detect(&self, payload: &[u8], port: u16) -> bool {
         if !self.config.enabled { return false; }
-        if payload.len() >= 5 {
-            let record_type = payload[0];
-            let version = u16::from_be_bytes([payload[1], payload[2]]);
+        if let [record_type, ver_hi, ver_lo, _, _, ..] = *payload {
+            let version = u16::from_be_bytes([ver_hi, ver_lo]);
             if record_type == 22 && version >= 0x0300 && version <= 0x0304 { return true; }
         }
         self.config.ports.contains(&port)
@@ -68,18 +85,16 @@ impl ProtocolAnalyzer for TlsAnalyzer {
         if !self.config.enabled || packet.payload().is_empty() { return None; }
 
         let payload = packet.payload();
-        if payload.len() < 5 { return None; }
+        let [content_type, _, _, len_hi, len_lo, ref body @ ..] = *payload else { return None; };
 
-        let record_type = TlsRecordType::from(payload[0]);
+        let record_type = TlsRecordType::from(content_type);
         if record_type != TlsRecordType::Handshake { return None; }
 
-        let length = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-        if payload.len() < 5 + length { return None; }
+        let length = u16::from_be_bytes([len_hi, len_lo]) as usize;
 
-        let record_data = &payload[5..5 + length];
-        if record_data.is_empty() { return None; }
+        let record_data = body.get(..length)?;
 
-        let handshake_type = TlsHandshakeType::from(record_data[0]);
+        let handshake_type = TlsHandshakeType::from(*record_data.first()?);
 
         match (handshake_type, packet.direction) {
             (TlsHandshakeType::ClientHello, Direction::ToServer | Direction::Unknown) => {

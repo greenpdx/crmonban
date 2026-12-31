@@ -6,6 +6,24 @@
 //! - Total pipeline latency and throughput
 //! - Bottleneck identification
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -45,6 +63,9 @@ impl Default for StageProfile {
 
 impl StageProfile {
     /// Create new stage profile
+    // Init-time only, constant bounds: a bad histogram config must fail loud
+    // at startup, never per packet.
+    #[allow(clippy::expect_used)]
     pub fn new() -> Self {
         // Histogram: 1ns to 1 second, 3 significant digits
         let histogram = Histogram::new_with_bounds(1, 1_000_000_000, 3)
@@ -338,6 +359,8 @@ impl Default for PipelineProfiler {
 
 impl PipelineProfiler {
     /// Create new pipeline profiler with all stages
+    // Init-time only, constant bounds: must fail loud at startup, not per packet.
+    #[allow(clippy::expect_used)]
     pub fn new() -> Self {
         let mut stages = HashMap::new();
         for stage in PipelineStage::all() {

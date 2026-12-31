@@ -61,12 +61,10 @@ impl DnsParser {
 
     /// Parse DNS message from payload
     pub fn parse_message(&self, payload: &[u8]) -> Option<DnsMessage> {
-        if payload.len() < 12 {
-            return None;
-        }
+        let header = payload.first_chunk::<12>()?;
 
-        let id = u16::from_be_bytes([payload[0], payload[1]]);
-        let flags = u16::from_be_bytes([payload[2], payload[3]]);
+        let id = u16::from_be_bytes([header[0], header[1]]);
+        let flags = u16::from_be_bytes([header[2], header[3]]);
 
         let is_response = (flags & 0x8000) != 0;
         let opcode = ((flags >> 11) & 0x0F) as u8;
@@ -76,10 +74,10 @@ impl DnsParser {
         let recursion_available = (flags & 0x0080) != 0;
         let rcode = (flags & 0x000F) as u8;
 
-        let qdcount = u16::from_be_bytes([payload[4], payload[5]]) as usize;
-        let ancount = u16::from_be_bytes([payload[6], payload[7]]) as usize;
-        let nscount = u16::from_be_bytes([payload[8], payload[9]]) as usize;
-        let arcount = u16::from_be_bytes([payload[10], payload[11]]) as usize;
+        let qdcount = u16::from_be_bytes([header[4], header[5]]) as usize;
+        let ancount = u16::from_be_bytes([header[6], header[7]]) as usize;
+        let nscount = u16::from_be_bytes([header[8], header[9]]) as usize;
+        let arcount = u16::from_be_bytes([header[10], header[11]]) as usize;
 
         let mut msg = DnsMessage {
             id,
@@ -142,12 +140,10 @@ impl DnsParser {
     fn parse_question(&self, payload: &[u8], offset: usize) -> Option<(DnsQuery, usize)> {
         let (name, offset) = self.parse_name(payload, offset)?;
 
-        if offset + 4 > payload.len() {
-            return None;
-        }
+        let fixed = payload.get(offset..)?.first_chunk::<4>()?;
 
-        let qtype = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
-        let qclass = u16::from_be_bytes([payload[offset + 2], payload[offset + 3]]);
+        let qtype = u16::from_be_bytes([fixed[0], fixed[1]]);
+        let qclass = u16::from_be_bytes([fixed[2], fixed[3]]);
 
         Some((
             DnsQuery {
@@ -163,26 +159,19 @@ impl DnsParser {
     fn parse_resource_record(&self, payload: &[u8], offset: usize) -> Option<(DnsAnswer, usize)> {
         let (name, offset) = self.parse_name(payload, offset)?;
 
-        if offset + 10 > payload.len() {
-            return None;
-        }
+        let fixed = payload.get(offset..)?.first_chunk::<10>()?;
 
-        let rtype = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
-        let rclass = u16::from_be_bytes([payload[offset + 2], payload[offset + 3]]);
-        let ttl = u32::from_be_bytes([
-            payload[offset + 4],
-            payload[offset + 5],
-            payload[offset + 6],
-            payload[offset + 7],
-        ]);
-        let rdlength = u16::from_be_bytes([payload[offset + 8], payload[offset + 9]]) as usize;
+        let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
+        let rclass = u16::from_be_bytes([fixed[2], fixed[3]]);
+        let ttl = u32::from_be_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]);
+        let rdlength = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
 
         let rdata_offset = offset + 10;
         if rdata_offset + rdlength > payload.len() {
             return None;
         }
 
-        let rdata = self.parse_rdata(payload, rdata_offset, rdlength, DnsRecordType::from(rtype));
+        let rdata = self.parse_rdata(payload, rdata_offset, rdlength, DnsRecordType::from(rtype))?;
 
         Some((
             DnsAnswer {
@@ -208,7 +197,7 @@ impl DnsParser {
                 break;
             }
 
-            let len = payload[offset] as usize;
+            let len = *payload.get(offset)? as usize;
 
             if len == 0 {
                 if !jumped {
@@ -219,10 +208,8 @@ impl DnsParser {
 
             // Check for compression pointer
             if len & 0xC0 == 0xC0 {
-                if offset + 1 >= payload.len() {
-                    return None;
-                }
-                let pointer = (((len & 0x3F) as usize) << 8) | (payload[offset + 1] as usize);
+                let low = *payload.get(offset + 1)?;
+                let pointer = (((len & 0x3F) as usize) << 8) | (low as usize);
                 if !jumped {
                     return_offset = offset + 2;
                 }
@@ -233,14 +220,12 @@ impl DnsParser {
             }
 
             offset += 1;
-            if offset + len > payload.len() {
-                return None;
-            }
+            let label = payload.get(offset..offset + len)?;
 
             if !name.is_empty() {
                 name.push('.');
             }
-            name.push_str(&String::from_utf8_lossy(&payload[offset..offset + len]));
+            name.push_str(&String::from_utf8_lossy(label));
             offset += len;
         }
 
@@ -248,12 +233,13 @@ impl DnsParser {
     }
 
     /// Parse RDATA based on record type
-    fn parse_rdata(&self, payload: &[u8], offset: usize, length: usize, rtype: DnsRecordType) -> DnsRdata {
-        let rdata = &payload[offset..offset + length];
+    fn parse_rdata(&self, payload: &[u8], offset: usize, length: usize, rtype: DnsRecordType) -> Option<DnsRdata> {
+        let rdata = payload.get(offset..offset + length)?;
 
-        match rtype {
+        Some(match rtype {
             DnsRecordType::A if length == 4 => {
-                DnsRdata::A(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]))
+                let octets = <[u8; 4]>::try_from(rdata).ok()?;
+                DnsRdata::A(Ipv4Addr::from(octets))
             }
             DnsRecordType::AAAA if length == 16 => {
                 let mut octets = [0u8; 16];
@@ -273,7 +259,7 @@ impl DnsParser {
                 }
             }
             DnsRecordType::MX if length >= 2 => {
-                let preference = u16::from_be_bytes([rdata[0], rdata[1]]);
+                let preference = u16::from_be_bytes(*rdata.first_chunk::<2>()?);
                 if let Some((exchange, _)) = self.parse_name(payload, offset + 2) {
                     DnsRdata::MX { preference, exchange }
                 } else {
@@ -284,10 +270,10 @@ impl DnsParser {
                 let mut txt = String::new();
                 let mut pos = 0;
                 while pos < length {
-                    let str_len = rdata[pos] as usize;
+                    let str_len = *rdata.get(pos)? as usize;
                     pos += 1;
-                    if pos + str_len <= length {
-                        txt.push_str(&String::from_utf8_lossy(&rdata[pos..pos + str_len]));
+                    if let Some(chunk) = rdata.get(pos..pos + str_len) {
+                        txt.push_str(&String::from_utf8_lossy(chunk));
                         pos += str_len;
                     } else {
                         break;
@@ -296,7 +282,7 @@ impl DnsParser {
                 DnsRdata::TXT(txt)
             }
             _ => DnsRdata::Unknown(rdata.to_vec()),
-        }
+        })
     }
 
     /// Detect DNS tunneling attempts
@@ -371,12 +357,12 @@ impl ProtocolParser for DnsParser {
 
     fn probe(&self, payload: &[u8], _direction: Direction) -> u8 {
         // Basic DNS header validation
-        if payload.len() < 12 {
+        let Some(header) = payload.first_chunk::<12>() else {
             return 0;
-        }
+        };
 
-        let qdcount = u16::from_be_bytes([payload[4], payload[5]]);
-        let ancount = u16::from_be_bytes([payload[6], payload[7]]);
+        let qdcount = u16::from_be_bytes([header[4], header[5]]);
+        let ancount = u16::from_be_bytes([header[6], header[7]]);
 
         // Reasonable counts
         if qdcount <= 20 && ancount <= 50 {

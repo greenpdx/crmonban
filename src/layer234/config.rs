@@ -1009,8 +1009,8 @@ impl SignatureConfig {
     pub fn to_vector(&self) -> [f32; VECTOR_DIM] {
         let mut vec = [0.0f32; VECTOR_DIM];
         for fv in &self.features {
-            if fv.index < VECTOR_DIM {
-                vec[fv.index] = fv.value;
+            if let Some(slot) = vec.get_mut(fv.index) {
+                *slot = fv.value;
             }
         }
         vec
