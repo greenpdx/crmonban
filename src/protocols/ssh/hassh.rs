@@ -167,109 +167,130 @@ impl HasshDatabase {
     }
 
     /// Load embedded well-known HASSH fingerprints
+    ///
+    /// Only entries that have been checked are embedded: each carries its
+    /// algorithm string, and a test asserts that MD5(string) equals the hash.
+    /// Entries whose origin could not be confirmed live in
+    /// [`Self::unverified_entries`] and are not loaded by default.
     pub fn load_embedded() -> Self {
         let mut db = Self::new();
 
-        // Well-known legitimate SSH clients
-        db.add_entry(HasshEntry {
-            hash: "ec7378c1a92f5a8dde7e8b7a1ddf33d1".into(),
-            string: Some("curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256;chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com;umac-64-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha1-etm@openssh.com,umac-64@openssh.com,umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1;none,zlib@openssh.com,zlib".into()),
-            software: Some("OpenSSH 8.x+".into()),
-            os: Some("Linux".into()),
-            category: HasshCategory::Client,
-            description: Some("Modern OpenSSH client with strong crypto".into()),
-            tags: vec!["openssh".into(), "linux".into()],
-            seen_count: 0,
-            first_seen: None,
-            last_seen: None,
-        });
+        // OpenSSH client defaults, roughly 7.6 through 8.x (no
+        // diffie-hellman-group-exchange-sha1).
+        db.add_entry(
+            HasshEntry {
+                hash: "ec7378c1a92f5a8dde7e8b7a1ddf33d1".into(),
+                string: Some("curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256,diffie-hellman-group14-sha1,ext-info-c;chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com;umac-64-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha1-etm@openssh.com,umac-64@openssh.com,umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1;none,zlib@openssh.com,zlib".into()),
+                software: Some("OpenSSH 7.6-8.x".into()),
+                os: None,
+                category: HasshCategory::Client,
+                description: Some("OpenSSH client defaults".into()),
+                tags: vec!["openssh".into()],
+                seen_count: 0,
+                first_seen: None,
+                last_seen: None,
+            },
+        );
 
-        // Paramiko (Python SSH library)
-        db.add_entry(HasshEntry {
-            hash: "06046964c022c6407d15a27b12a6a4fb".into(),
-            string: None,
-            software: Some("Paramiko".into()),
-            os: None,
-            category: HasshCategory::Client,
-            description: Some("Python Paramiko SSH library".into()),
-            tags: vec!["paramiko".into(), "python".into()],
-            seen_count: 0,
-            first_seen: None,
-            last_seen: None,
-        });
-
-        // PuTTY
-        db.add_entry(HasshEntry {
-            hash: "92674389fa1e47a27ddd8d9b63ecd42b".into(),
-            string: None,
-            software: Some("PuTTY".into()),
-            os: Some("Windows".into()),
-            category: HasshCategory::Client,
-            description: Some("PuTTY SSH client".into()),
-            tags: vec!["putty".into(), "windows".into()],
-            seen_count: 0,
-            first_seen: None,
-            last_seen: None,
-        });
-
-        // Known malicious fingerprints
-        db.add_malware(MalwareInfo {
-            hash: "b12d2571ef48f08dba6c424dc78f96fe".into(),
-            family: "Cobalt Strike".into(),
-            variant: Some("SSH beacon".into()),
-            confidence: 0.95,
-            description: "Cobalt Strike SSH beacon default configuration".into(),
-            references: vec!["https://thedfirreport.com/".into()],
-        });
-
-        db.add_malware(MalwareInfo {
-            hash: "3b01b9a07e6c0f48c4c0ebb94e7ca6e5".into(),
-            family: "Mirai".into(),
-            variant: Some("SSH spreader".into()),
-            confidence: 0.9,
-            description: "Mirai botnet SSH scanner/spreader".into(),
-            references: vec![],
-        });
-
-        db.add_malware(MalwareInfo {
-            hash: "c49023c860fa0a50be7dbd1fadd0ab3c".into(),
-            family: "Generic Scanner".into(),
-            variant: None,
-            confidence: 0.7,
-            description: "Mass SSH scanner commonly used in attacks".into(),
-            references: vec![],
-        });
-
-        // Offensive tools (pentest/red team - flag but not necessarily malicious)
-        db.add_entry(HasshEntry {
-            hash: "1e8a3b9e4c0f2d7a5b6c8d9e0f1a2b3c".into(),
-            string: None,
-            software: Some("Metasploit".into()),
-            os: None,
-            category: HasshCategory::OffensiveTool,
-            description: Some("Metasploit Framework SSH module".into()),
-            tags: vec!["metasploit".into(), "pentest".into()],
-            seen_count: 0,
-            first_seen: None,
-            last_seen: None,
-        });
-
-        db.add_entry(HasshEntry {
-            hash: "2f9b4c0e5d1a6b8c9d0e1f2a3b4c5d6e".into(),
-            string: None,
-            software: Some("Hydra".into()),
-            os: None,
-            category: HasshCategory::Bot,
-            description: Some("THC-Hydra brute force tool".into()),
-            tags: vec!["hydra".into(), "bruteforce".into()],
-            seen_count: 0,
-            first_seen: None,
-            last_seen: None,
-        });
+        // OpenSSH client defaults, 7.4 and 7.5 (still offers
+        // diffie-hellman-group-exchange-sha1). This hash is the example the
+        // HASSH project lists for OpenSSH_7.7p1 Ubuntu-4.
+        db.add_entry(
+            HasshEntry {
+                hash: "06046964c022c6407d15a27b12a6a4fb".into(),
+                string: Some("curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group-exchange-sha1,diffie-hellman-group14-sha256,diffie-hellman-group14-sha1,ext-info-c;chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com;umac-64-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha1-etm@openssh.com,umac-64@openssh.com,umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1;none,zlib@openssh.com,zlib".into()),
+                software: Some("OpenSSH 7.4-7.7".into()),
+                os: None,
+                category: HasshCategory::Client,
+                description: Some("OpenSSH client defaults (older)".into()),
+                tags: vec!["openssh".into()],
+                seen_count: 0,
+                first_seen: None,
+                last_seen: None,
+            },
+        );
 
         info!(entries = db.stats.total_entries, malware = db.stats.malware_fingerprints,
               "Loaded embedded HASSH database");
         db
+    }
+
+    /// Fingerprints that shipped in the embedded list without an algorithm
+    /// string or a traceable source. They are kept here so they are not lost,
+    /// but they are NOT loaded by [`Self::load_embedded`].
+    ///
+    /// Before moving one back, find the algorithm string it was computed from
+    /// (so the hash can be checked) and a reference for the attribution. Two of
+    /// them (Metasploit, Hydra) are sequential hex patterns and are almost
+    /// certainly placeholders, not real MD5 values. A wrong entry here is not
+    /// harmless: server fingerprints are tested against the same list, so a
+    /// mislabelled hash flags legitimate hosts as malware.
+    pub fn unverified_entries() -> (Vec<HasshEntry>, Vec<MalwareInfo>) {
+        let entries = vec![
+            HasshEntry {
+                hash: "92674389fa1e47a27ddd8d9b63ecd42b".into(),
+                string: None,
+                software: Some("PuTTY".into()),
+                os: Some("Windows".into()),
+                category: HasshCategory::Client,
+                description: Some("PuTTY SSH client (unverified)".into()),
+                tags: vec!["putty".into(), "windows".into()],
+                seen_count: 0,
+                first_seen: None,
+                last_seen: None,
+            },
+            HasshEntry {
+                hash: "1e8a3b9e4c0f2d7a5b6c8d9e0f1a2b3c".into(),
+                string: None,
+                software: Some("Metasploit".into()),
+                os: None,
+                category: HasshCategory::OffensiveTool,
+                description: Some("Metasploit Framework SSH module (unverified, likely placeholder)".into()),
+                tags: vec!["metasploit".into(), "pentest".into()],
+                seen_count: 0,
+                first_seen: None,
+                last_seen: None,
+            },
+            HasshEntry {
+                hash: "2f9b4c0e5d1a6b8c9d0e1f2a3b4c5d6e".into(),
+                string: None,
+                software: Some("Hydra".into()),
+                os: None,
+                category: HasshCategory::Bot,
+                description: Some("THC-Hydra brute force tool (unverified, likely placeholder)".into()),
+                tags: vec!["hydra".into(), "bruteforce".into()],
+                seen_count: 0,
+                first_seen: None,
+                last_seen: None,
+            },
+        ];
+        let malware = vec![
+            MalwareInfo {
+                hash: "b12d2571ef48f08dba6c424dc78f96fe".into(),
+                family: "Cobalt Strike".into(),
+                variant: Some("SSH beacon".into()),
+                confidence: 0.95,
+                description: "Cobalt Strike SSH beacon default configuration (unverified)".into(),
+                references: vec!["https://thedfirreport.com/".into()],
+            },
+            MalwareInfo {
+                hash: "3b01b9a07e6c0f48c4c0ebb94e7ca6e5".into(),
+                family: "Mirai".into(),
+                variant: Some("SSH spreader".into()),
+                confidence: 0.9,
+                description: "Mirai botnet SSH scanner/spreader (unverified)".into(),
+                references: vec![],
+            },
+            MalwareInfo {
+                hash: "c49023c860fa0a50be7dbd1fadd0ab3c".into(),
+                family: "Generic Scanner".into(),
+                variant: None,
+                confidence: 0.7,
+                description: "Mass SSH scanner commonly used in attacks (unverified)".into(),
+                references: vec![],
+            },
+        ];
+        (entries, malware)
     }
 
     /// Add fingerprint entry
@@ -575,25 +596,66 @@ mod tests {
     fn test_embedded_database() {
         let db = HasshDatabase::load_embedded();
         assert!(db.stats.total_entries > 0);
-        assert!(db.stats.malware_fingerprints > 0);
+        // No malware fingerprint ships until one can be verified.
+        assert_eq!(db.stats.malware_fingerprints, 0);
+    }
+
+    /// Every embedded entry must carry the algorithm string it was computed
+    /// from, and the hash must be the MD5 of that string. This keeps guessed or
+    /// mistyped fingerprints out of the default list.
+    #[test]
+    fn embedded_entries_hash_matches_their_string() {
+        let db = HasshDatabase::load_embedded();
+        for (hash, entry) in &db.fingerprints {
+            let string = entry
+                .string
+                .as_ref()
+                .unwrap_or_else(|| panic!("embedded entry {hash} has no algorithm string"));
+            assert_eq!(
+                format!("{:x}", md5::compute(string)),
+                *hash,
+                "hash does not match algorithm string for {:?}",
+                entry.software
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_entries_are_not_loaded_by_default() {
+        let db = HasshDatabase::load_embedded();
+        let (entries, malware) = HasshDatabase::unverified_entries();
+        assert!(!entries.is_empty() && !malware.is_empty());
+        for e in &entries {
+            assert!(db.lookup(&e.hash).entry.is_none(), "{} is loaded", e.hash);
+        }
+        for m in &malware {
+            assert!(!db.lookup(&m.hash).is_malicious, "{} is loaded", m.hash);
+        }
     }
 
     #[test]
     fn test_malware_lookup() {
-        let db = HasshDatabase::load_embedded();
+        // The lookup path itself, exercised with an explicitly added entry.
+        let mut db = HasshDatabase::load_embedded();
+        db.add_malware(MalwareInfo {
+            hash: "00112233445566778899aabbccddeeff".into(),
+            family: "TestFamily".into(),
+            variant: None,
+            confidence: 0.9,
+            description: "test entry".into(),
+            references: vec![],
+        });
 
-        // Test known malware hash
-        let result = db.lookup("b12d2571ef48f08dba6c424dc78f96fe");
+        let result = db.lookup("00112233445566778899AABBCCDDEEFF");
         assert!(result.is_malicious);
-        assert!(result.malware.is_some());
-        assert_eq!(result.malware.unwrap().family, "Cobalt Strike");
+        assert_eq!(result.malware.unwrap().family, "TestFamily");
     }
 
     #[test]
     fn test_legitimate_lookup() {
         let db = HasshDatabase::load_embedded();
 
-        // Test known legitimate hash
+        // Stock OpenSSH client fingerprint
         let result = db.lookup("ec7378c1a92f5a8dde7e8b7a1ddf33d1");
         assert!(!result.is_malicious);
         assert!(result.entry.is_some());
