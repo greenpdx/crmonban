@@ -20,6 +20,8 @@ pub mod ipc;
 pub mod malware_detect;
 pub mod models;
 pub mod monitor;
+// Parked: not referenced by the daemon. See docs/DEAD_CODE_INVENTORY.md.
+#[cfg(feature = "journald-monitor")]
 pub mod journald_monitor;
 pub mod layer234;
 pub mod l2_monitor;
@@ -32,6 +34,8 @@ pub mod siem;
 pub mod signatures;
 #[cfg(feature = "testing")]
 pub mod testing;
+// Parked: nothing starts the proxy. See docs/DEAD_CODE_INVENTORY.md.
+#[cfg(feature = "tls-proxy")]
 pub mod tls_proxy;
 pub mod zones;
 
@@ -72,7 +76,8 @@ pub mod engine;
 pub mod audit;
 
 // Parallel processing
-#[cfg(feature = "parallel")]
+// Parked: not referenced by the daemon. See docs/DEAD_CODE_INVENTORY.md.
+#[cfg(feature = "parallel-pipeline")]
 pub mod parallel;
 
 // Network Scanning (Free: Nmap, Ettercap, Metasploit, Burp)
@@ -170,6 +175,26 @@ pub enum BanOutcome {
     ObserveOnly,
 }
 
+/// TLS proxy settings to hand to the firewall, or `None` when disabled.
+///
+/// The firewall turns these settings into rules that redirect TLS traffic to
+/// the proxy port. The daemon itself never starts the proxy: `start_tls_proxy`
+/// has no caller and the module is parked behind the `tls-proxy` feature. So
+/// unless something else is listening on that port, the redirect sends TLS
+/// traffic nowhere. The rules are still installed, as before, because an
+/// external listener may be in use; this only makes the situation visible.
+fn tls_proxy_firewall_config(config: &Config) -> Option<config::TlsProxyConfig> {
+    if !config.tls_proxy.enabled {
+        return None;
+    }
+    warn!(
+        "tls_proxy.enabled is set: TLS redirect rules will be installed, but this daemon \
+         does not start the TLS proxy. Unless another process listens on the proxy port, \
+         redirected TLS traffic will fail (see docs/DEAD_CODE_INVENTORY.md)"
+    );
+    Some(config.tls_proxy.clone())
+}
+
 /// Core crmonban instance
 pub struct Crmonban {
     config: Config,
@@ -204,11 +229,7 @@ impl Crmonban {
         } else {
             None
         };
-        let tls_proxy = if config.tls_proxy.enabled {
-            Some(config.tls_proxy.clone())
-        } else {
-            None
-        };
+        let tls_proxy = tls_proxy_firewall_config(&config);
         let port_rules = if config.port_rules.enabled {
             Some(config.port_rules.clone())
         } else {
@@ -257,11 +278,7 @@ impl Crmonban {
         } else {
             None
         };
-        let tls_proxy = if config.tls_proxy.enabled {
-            Some(config.tls_proxy.clone())
-        } else {
-            None
-        };
+        let tls_proxy = tls_proxy_firewall_config(&config);
         let port_rules = if config.port_rules.enabled {
             Some(config.port_rules.clone())
         } else {
