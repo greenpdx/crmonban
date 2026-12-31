@@ -991,7 +991,13 @@ impl WorkerThread {
                     let flow_state = if let Some(ref flow) = analysis.flow {
                         FlowState {
                             established: flow.state == crate::core::FlowState::Established,
-                            to_server: flow.fwd_packets > flow.bwd_packets,
+                            // Direction of THIS packet, as set by the flow
+                            // tracker. This used to be `fwd_packets >
+                            // bwd_packets`, a packet-count guess that reversed
+                            // on any flow where the server had sent more
+                            // packets, so `flow:to_server` rules missed there.
+                            to_server: analysis.packet.direction
+                                == crate::core::Direction::ToServer,
                         }
                     } else {
                         FlowState::default()
@@ -1558,6 +1564,18 @@ impl WorkerPool {
         self.workers[0].profile_snapshot()
     }
 
+    /// Close the open layer 2-4 detection windows on every worker and return
+    /// what they report. See [`WorkerThread::flush_layer234`]: a window is
+    /// otherwise examined only when a later packet crosses its boundary, so the
+    /// tail of a burst, or of a replayed capture, would go unreported.
+    pub async fn flush_layer234(&mut self) -> Vec<DetectionEvent> {
+        let mut events = Vec::new();
+        for worker in &mut self.workers {
+            events.extend(worker.flush_layer234().await);
+        }
+        events
+    }
+
     /// Get mutable reference to first worker (for testing)
     #[cfg(test)]
     pub fn worker_mut(&mut self) -> &mut WorkerThread {
@@ -1906,6 +1924,92 @@ mod tests {
         let label2 = vec![0xFFu8; 63];
         let events = pool.process(make_dns_query(&[label1, label2]), &config).await;
         assert!(events.iter().any(|e| e.message.contains("Possible DNS tunneling")));
+    }
+
+    /// Build a TCP packet with a payload.
+    fn make_tcp_payload_packet(
+        src: &str,
+        dst: &str,
+        src_port: u16,
+        dst_port: u16,
+        flags: TcpFlags,
+        payload: &[u8],
+    ) -> Packet {
+        let mut packet = make_tcp_packet(src, dst, src_port, dst_port, flags);
+        if let Some(tcp) = packet.tcp_mut() {
+            tcp.payload = payload.to_vec();
+        }
+        packet.raw_len = 40 + payload.len() as u32;
+        packet
+    }
+
+    /// Regression: the signature stage used to derive `to_server` from packet
+    /// counts (`fwd_packets > bwd_packets`). On a flow where the server has sent
+    /// more packets than the client, such as any download, a client packet was
+    /// then treated as going to the client and `flow:to_server` rules missed.
+    #[tokio::test]
+    async fn signature_to_server_rule_matches_when_server_sent_more_packets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("test.rules"),
+            "alert tcp any any -> any any (msg:\"TEST client token\"; \
+             flow:established,to_server; content:\"EVILTOKEN\"; sid:9900001; rev:1;)\n\
+             alert tcp any any -> any any (msg:\"TEST server token\"; \
+             flow:established,to_client; content:\"SRVTOKEN\"; sid:9900002; rev:1;)\n",
+        )
+        .unwrap();
+
+        let mut pool = WorkerPool::new(WorkerConfig {
+            rules_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        });
+        let mut config = PipelineConfig::default();
+        config.enable_ipfilter = false;
+        config.enable_layer234 = false;
+        config.enable_flows = true;
+        config.enable_signatures = true;
+
+        let (client, server) = ("10.0.0.5", "192.168.1.10");
+        let syn_ack = TcpFlags { syn: true, ack: true, fin: false, rst: false, psh: false, urg: false, ece: false, cwr: false };
+
+        // Handshake.
+        pool.process(make_tcp_packet(client, server, 40000, 8080, syn_flags()), &config).await;
+        pool.process(make_tcp_packet(server, client, 8080, 40000, syn_ack), &config).await;
+        pool.process(make_tcp_packet(client, server, 40000, 8080, ack_flags()), &config).await;
+
+        // The server sends more packets than the client has (a download).
+        for _ in 0..6 {
+            let pkt = make_tcp_payload_packet(server, client, 8080, 40000, ack_psh_flags(), b"benign response data");
+            let events = pool.process(pkt, &config).await;
+            assert!(events.is_empty(), "benign server data should not match: {:?}", events);
+        }
+
+        // Client packet carrying the token: the to_server rule must fire.
+        let pkt = make_tcp_payload_packet(client, server, 40000, 8080, ack_psh_flags(), b"xx EVILTOKEN xx");
+        let events = pool.process(pkt, &config).await;
+        assert!(
+            events.iter().any(|e| e.message.contains("TEST client token")),
+            "to_server rule missed a client packet on a server-heavy flow: {:?}",
+            events
+        );
+
+        // And direction still gates: the same token from the server must not
+        // fire the to_server rule, while the to_client rule fires on its own token.
+        let pkt = make_tcp_payload_packet(server, client, 8080, 40000, ack_psh_flags(), b"xx EVILTOKEN xx");
+        let events = pool.process(pkt, &config).await;
+        assert!(
+            !events.iter().any(|e| e.message.contains("TEST client token")),
+            "to_server rule fired on a server packet: {:?}",
+            events
+        );
+
+        let pkt = make_tcp_payload_packet(server, client, 8080, 40000, ack_psh_flags(), b"xx SRVTOKEN xx");
+        let events = pool.process(pkt, &config).await;
+        assert!(
+            events.iter().any(|e| e.message.contains("TEST server token")),
+            "to_client rule missed a server packet: {:?}",
+            events
+        );
     }
 
     /// Test 1: Flow Tracker stage

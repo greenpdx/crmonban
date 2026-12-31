@@ -64,6 +64,20 @@ jobs:
     - name: Lite build
       run: cargo check --locked --no-default-features --features lite --bin crmonban
 
+    # Parked code is off by default (docs/DEAD_CODE_INVENTORY.md). Keep it
+    # building and passing so it can be switched on later without archaeology.
+    - name: Parked code, build and test
+      run: cargo test --locked --lib --features all-protocols,tls-proxy,journald-monitor,parallel-pipeline,llm
+
+    # These parked features have known failing tests (see the inventory), so
+    # they are only checked for compilation.
+    - name: Parked code, compile only
+      run: cargo check --locked --lib --features extra234,extra34,wireless,scan,dbus
+
+    # The benchmarks went unbuilt for long enough that one stopped compiling.
+    - name: Benchmarks compile
+      run: cargo check --locked --benches
+
   audit:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

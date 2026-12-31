@@ -152,11 +152,11 @@ neli-wifi = { version = "0.6", optional = true }
 tokio-rustls = "0.26"
 rustls = "0.23"
 rustls-pemfile = "2.2"
-rcgen = "0.14"
-webpki-roots = "1.0"
-x509-parser = "0.18"
-time = "0.3"
-pem = "3.0"
+rcgen = { version = "0.14", optional = true }
+webpki-roots = { version = "1.0", optional = true }
+x509-parser = { version = "0.18", optional = true }
+time = { version = "0.3", optional = true }
+pem = { version = "3.0", optional = true }
 
 [[bin]]
 name = "crmonban"
@@ -186,12 +186,23 @@ path = "src/bin/layer234_pcap.rs"
 name = "layer234_nfqueue"
 path = "src/bin/layer234_nfqueue.rs"
 
+# Both benchmarks have their own `fn main` and command line. Without
+# `harness = false` cargo wraps them in the libtest harness, which never calls
+# that main and rejects their options, so `cargo bench` ran nothing.
+[[bench]]
+name = "pcap_benchmark"
+harness = false
+
+[[bench]]
+name = "matrix_benchmark"
+harness = false
+
 [lib]
 name = "crmonban"
 path = "src/lib.rs"
 
 [features]
-default = ["nids", "all-protocols", "testing"]
+default = ["nids", "wired-protocols", "testing"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # monban-lite: an architecture-agnostic build for embedded gateways and switches
@@ -219,7 +230,7 @@ lite = [
     "signatures",
     "flow-tracking",
     "protocols",
-    "all-protocols",
+    "wired-protocols",
     "threat-intel",
     # ml-detection is the lightweight anomaly scorer (rand/bincode/parking_lot,
     # all tiny pure Rust) and is woven through the packet-engine worker pipeline;
@@ -314,6 +325,12 @@ all-protocols = [
 
 # ICS/SCADA protocol group
 ics-protocols = ["proto-modbus", "proto-dnp3", "proto-enip"]
+# The four parsers the packet engine actually calls today (through
+# ProtocolDetector). This is what the default and lite builds compile. The other
+# 18 parsers in all-protocols are complete but nothing instantiates them: they
+# register through protocols::init_registry(), which only a test calls. Build
+# with --features all-protocols to compile them. See docs/DEAD_CODE_INVENTORY.md.
+wired-protocols = ["proto-http", "proto-dns", "proto-tls", "proto-ssh"]
 
 # Individual protocol features
 proto-http = []
@@ -373,6 +390,21 @@ extra34 = []
 # - KRACK attack detection
 # - Karma attack detection
 wireless = ["dep:neli", "dep:neli-wifi"]
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Parked modules: finished or half-finished code that the daemon never starts.
+# Each is off by default so it is not compiled, linked or audited as part of the
+# shipped binary. docs/DEAD_CODE_INVENTORY.md says what each needs before it can
+# be switched on.
+# ─────────────────────────────────────────────────────────────────────────────
+# src/tls_proxy.rs: transparent TLS interception proxy and its CA. Nothing calls
+# start_tls_proxy().
+tls-proxy = ["dep:rcgen", "dep:webpki-roots", "dep:x509-parser", "dep:time", "dep:pem"]
+# src/journald_monitor.rs: journald log source. Not referenced anywhere.
+journald-monitor = []
+# src/parallel/: rayon batch pipeline. Not referenced anywhere. (The `parallel`
+# feature itself stays on: the signature matcher uses rayon.)
+parallel-pipeline = ["parallel"]
 
 [dev-dependencies]
 tempfile = "3.27"
