@@ -346,8 +346,33 @@ impl PacketEngine {
                                 }
                             }
                             Ok(None) => {
-                                // No packet available, brief sleep
-                                std::thread::sleep(Duration::from_micros(100));
+                                // No packet available. Instead of a blind sleep,
+                                // wait the same interval ON THE VERDICT CHANNEL:
+                                // a verdict the pipeline finishes during the wait
+                                // is applied immediately (plan 2.2) rather than
+                                // after the sleep, which mattered exactly when a
+                                // lone queued packet was stalled on its verdict.
+                                // AF_PACKET's next_packet already blocked for
+                                // timeout_ms, so this wait is marginal there.
+                                match verdict_rx.recv_timeout(Duration::from_micros(100)) {
+                                    Ok((id, accept, mark)) => {
+                                        if let Err(e) =
+                                            capture.set_verdict_marked(id, accept, mark)
+                                        {
+                                            warn!(
+                                                "Failed to set verdict for packet {}: {}",
+                                                id, e
+                                            );
+                                        }
+                                    }
+                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                                        // Pipeline gone; the state check at the top
+                                        // of the loop decides whether to stop. Keep
+                                        // the old pacing so this cannot spin.
+                                        std::thread::sleep(Duration::from_micros(100));
+                                    }
+                                }
                             }
                             Err(e) => {
                                 error!("Capture error: {}", e);

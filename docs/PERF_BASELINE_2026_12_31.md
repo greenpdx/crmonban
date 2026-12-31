@@ -124,7 +124,41 @@ seen from two sides.
 - Acceptance for every perf PR: these tables re-measured, plus the full lab
   battery and the PR #34 spoof test green.
 
-## 5. Reproduction
+## 5. After PR E (cheap wins, same day)
+
+PR E applied plan 2.1 (release `opt-level = 3`; `profiling` out of the
+default stack) and 2.2's cheap half (the capture loop waits its idle
+interval on the verdict channel, so a finished verdict applies immediately
+instead of after the sleep). Re-measured with the same captures, rules and
+method:
+
+| metric | baseline | after PR E |
+|---|---|---|
+| LAN all-stages mean / p99 | 272 / 327 µs | **259 / 304 µs** (−5%) |
+| LAN throughput (one worker) | 3,661 pkt/s | 3,850 pkt/s |
+| ip_filter / flow / l234 / proto / ml | 10.4 / 2.8 / 1.0 / 1.4 / 3.7 µs | 6.7 / 2.1 / 0.7 / 0.9 / 3.4 µs |
+| signatures stage | 251 µs (92.9%) | 244 µs (94.6%) |
+| flow-only floor | 1.8 µs (498k/s) | 1.6 µs (556k/s) |
+| detections (LAN replay) | TP 209, FP 0, first at pkt 9 | identical |
+| live TCP / UDP64 / UDP1400 / RTT | §3 | unchanged within run variance |
+
+As §2 predicted: the non-signature stages got 20–35% cheaper, detections
+are bit-identical, and the mean barely moves because the signature stage is
+the pipeline. The live numbers do not move at all — the DPI queue bounds
+them, not the engine pipeline. The remaining 2.2 half (poll the NFQUEUE fd
+and a verdict eventfd together instead of the 100 µs idle tick) needs the
+nfq socket's fd, which the nfq crate does not expose; it folds into the
+fanout PR (2.3), which rebuilds queue handling anyway. 2.4's payload-borrow
+item is a lifetime refactor across the pipeline, not a cheap win; it is
+parked until after the signature prefilter, which dwarfs it.
+
+Measurement note: the lab battery's scan→ban step must not run within a few
+minutes of another scan from the same source — TRW scores first-contact
+novelty, so an immediately repeated scan of the same ports is invisible to
+it by design (the log monitor's 60 s window also overlaps). A back-to-back
+run fails step 1 spuriously; after a 5-minute cooldown it passes.
+
+## 6. Reproduction
 
 ```sh
 # Record (on the gateway VM; generates the same mix):

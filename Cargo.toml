@@ -181,6 +181,13 @@ path = "src/bin/validate_patterns.rs"
 name = "validate_nginx_logs"
 path = "src/bin/validate_nginx_logs.rs"
 
+# Uses hdrhistogram directly, which only the profiling feature pulls in now
+# that the default stack no longer carries it (plan 2.1).
+[[bin]]
+name = "layer_benchmark"
+path = "src/bin/layer_benchmark.rs"
+required-features = ["profiling"]
+
 [[bin]]
 name = "layer234_pcap"
 path = "src/bin/layer234_pcap.rs"
@@ -287,7 +294,11 @@ profiling = ["dep:hdrhistogram", "dep:parking_lot"]
 # discontinued Intel Hyperscan C library and requires libhs to build. The
 # signature matcher falls back to the pure-Rust `regex` engine without it. Opt
 # in explicitly with `--features hyperscan` (or use nids-hyperscan). (Audit A17.)
-nids = ["signatures", "flow-tracking", "protocols", "threat-intel", "ml-detection", "correlation", "packet-engine", "parallel", "profiling"]
+# `profiling` is NOT in the default stack (plan 2.1): with it on, every packet
+# takes a mutex and writes an hdrhistogram entry per stage. The always-on
+# PipelineMetrics still gives per-stage pass/mark/time counters; enable
+# `--features profiling` for percentile histograms (bench/diagnosis builds).
+nids = ["signatures", "flow-tracking", "protocols", "threat-intel", "ml-detection", "correlation", "packet-engine", "parallel"]
 # Convenience: the full NIDS stack WITH Hyperscan acceleration (needs libhs).
 nids-hyperscan = ["nids", "hyperscan"]
 
@@ -417,8 +428,10 @@ tempfile = "3.27"
 lto = true
 # Single codegen unit for better optimization
 codegen-units = 1
-# Optimize for size (use "s" for less aggressive, "z" for smallest)
-opt-level = "s"
+# Optimize for speed (plan 2.1): the WAN/default tier trades binary size for
+# per-packet throughput. Constrained devices use [profile.release-small] (opt
+# "z"), which inherits everything else here.
+opt-level = 3
 # Strip debug symbols
 strip = true
 # Unwind on panic (the default). With abort, a panic anywhere took the whole
