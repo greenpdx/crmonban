@@ -368,26 +368,17 @@ impl SshParser {
     }
 
     /// Read SSH string (uint32 length + data)
+    ///
+    /// All offset arithmetic is checked. The length is a wire-controlled u32,
+    /// so on 32-bit targets (the monban-lite ARM/MIPS builds) `offset + length`
+    /// can wrap; an unchecked add would pass the bounds test and then panic on
+    /// the slice.
     fn read_string(&self, data: &[u8], offset: &mut usize) -> Option<String> {
-        if *offset + 4 > data.len() {
-            return None;
-        }
-
-        let length = u32::from_be_bytes([
-            data[*offset],
-            data[*offset + 1],
-            data[*offset + 2],
-            data[*offset + 3],
-        ]) as usize;
-
-        *offset += 4;
-
-        if *offset + length > data.len() {
-            return None;
-        }
-
-        let s = std::str::from_utf8(&data[*offset..*offset + length]).ok()?.to_string();
-        *offset += length;
+        let length = self.read_u32(data, offset)? as usize;
+        let end = offset.checked_add(length)?;
+        let bytes = data.get(*offset..end)?;
+        let s = std::str::from_utf8(bytes).ok()?.to_string();
+        *offset = end;
         Some(s)
     }
 
@@ -399,19 +390,10 @@ impl SshParser {
 
     /// Read uint32
     fn read_u32(&self, data: &[u8], offset: &mut usize) -> Option<u32> {
-        if *offset + 4 > data.len() {
-            return None;
-        }
-
-        let val = u32::from_be_bytes([
-            data[*offset],
-            data[*offset + 1],
-            data[*offset + 2],
-            data[*offset + 3],
-        ]);
-
-        *offset += 4;
-        Some(val)
+        let end = offset.checked_add(4)?;
+        let bytes: [u8; 4] = data.get(*offset..end)?.try_into().ok()?;
+        *offset = end;
+        Some(u32::from_be_bytes(bytes))
     }
 }
 
@@ -459,6 +441,39 @@ pub fn has_weak_algorithms(algorithms: &[String], weak_list: &[&str]) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_string_rejects_length_past_buffer() {
+        let parser = SshParser::new(true);
+        // Declared length 0xFFFF_FFFF with 3 bytes of data behind it.
+        let data = [0xFF, 0xFF, 0xFF, 0xFF, b'a', b'b', b'c'];
+        let mut offset = 0;
+        assert_eq!(parser.read_string(&data, &mut offset), None);
+    }
+
+    #[test]
+    fn readers_do_not_wrap_on_huge_offsets() {
+        // On 32-bit targets a wire length near u32::MAX can wrap `offset +
+        // length`. Start from an offset near usize::MAX to exercise the same
+        // wrap on every target: the readers must return None, not panic.
+        let parser = SshParser::new(true);
+        let data = [0u8; 8];
+
+        let mut offset = usize::MAX - 2;
+        assert_eq!(parser.read_u32(&data, &mut offset), None);
+
+        let mut offset = usize::MAX - 2;
+        assert_eq!(parser.read_string(&data, &mut offset), None);
+    }
+
+    #[test]
+    fn read_string_reads_exact_bytes_and_advances() {
+        let parser = SshParser::new(true);
+        let data = [0, 0, 0, 3, b'a', b'b', b'c', 0xEE];
+        let mut offset = 0;
+        assert_eq!(parser.read_string(&data, &mut offset).as_deref(), Some("abc"));
+        assert_eq!(offset, 7);
+    }
 
     #[test]
     fn test_is_ssh() {

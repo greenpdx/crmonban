@@ -17,10 +17,13 @@ pub const SSH_KEYWORDS: &[&str] = &[
 ];
 
 /// Known malicious HASSH fingerprints
-pub const SUSPICIOUS_HASSH: &[&str] = &[
-    // Common attack tools
-    "ec7378c1a92f5a8dde7e8b7a1ddf33d1", // Metasploit
-];
+///
+/// Empty on purpose. The one entry this list held,
+/// `ec7378c1a92f5a8dde7e8b7a1ddf33d1` labelled "Metasploit", is the stock
+/// OpenSSH 7.6-8.x client fingerprint (see `hassh.rs`, where a test checks the
+/// hash against its algorithm string). Flagging it would mark most real SSH
+/// clients as malware. Add entries only with the algorithm string and a source.
+pub const SUSPICIOUS_HASSH: &[&str] = &[];
 
 /// Suspicious SSH software patterns
 pub const SUSPICIOUS_SOFTWARE: &[&str] = &[

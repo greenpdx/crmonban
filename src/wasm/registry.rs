@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -213,10 +214,13 @@ impl Default for PluginRegistry {
 }
 
 /// Hot-reloader that runs in background
+///
+/// `run` blocks the calling thread. Call [`HotReloader::stop_handle`] before
+/// starting it and use the handle from another thread to end the loop.
 pub struct HotReloader {
     registry: Arc<RwLock<PluginRegistry>>,
     interval: Duration,
-    running: bool,
+    running: Arc<AtomicBool>,
 }
 
 impl HotReloader {
@@ -225,16 +229,24 @@ impl HotReloader {
         Self {
             registry,
             interval,
-            running: false,
+            running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Flag shared with the loop. Store `false` in it to stop `run`.
+    ///
+    /// The flag used to be a plain `bool` behind `&mut self`, so nothing could
+    /// clear it while `run` held the borrow and the loop could never end.
+    pub fn stop_handle(&self) -> Arc<AtomicBool> {
+        self.running.clone()
     }
 
     /// Start hot-reload loop (blocks current thread)
     pub fn run(&mut self) {
-        self.running = true;
+        self.running.store(true, Ordering::SeqCst);
         info!("Hot-reloader started with interval {:?}", self.interval);
 
-        while self.running {
+        while self.running.load(Ordering::SeqCst) {
             std::thread::sleep(self.interval);
 
             if let Ok(mut registry) = self.registry.write() {
@@ -245,12 +257,12 @@ impl HotReloader {
 
     /// Stop the hot-reloader
     pub fn stop(&mut self) {
-        self.running = false;
+        self.running.store(false, Ordering::SeqCst);
     }
 
     /// Check if running
     pub fn is_running(&self) -> bool {
-        self.running
+        self.running.load(Ordering::SeqCst)
     }
 }
 
@@ -269,6 +281,20 @@ mod tests {
             IpProtocol::Tcp,
             "lo",
         )
+    }
+
+    #[test]
+    fn hot_reloader_stops_through_handle() {
+        let registry = Arc::new(RwLock::new(PluginRegistry::new()));
+        let mut reloader = HotReloader::new(registry, Duration::from_millis(5));
+        let stop = reloader.stop_handle();
+
+        let handle = std::thread::spawn(move || reloader.run());
+        std::thread::sleep(Duration::from_millis(30));
+        stop.store(false, Ordering::SeqCst);
+
+        // Joins only if the loop observes the flag.
+        handle.join().expect("reloader thread panicked");
     }
 
     #[test]
