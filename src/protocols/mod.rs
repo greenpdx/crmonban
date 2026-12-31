@@ -930,8 +930,16 @@ mod tests {
     #[test]
     fn test_init_registry() {
         let registry = init_registry();
-        // Registry should have protocols if features are enabled
-        // Number depends on which features are compiled
-        assert!(registry.len() >= 0);
+        // Each compiled-in protocol feature must register its parser. (This
+        // used to assert `len() >= 0`, which is always true.)
+        #[cfg(feature = "proto-http")]
+        assert!(registry.get_by_name("http").is_some());
+        #[cfg(feature = "proto-dns")]
+        assert!(registry.get_by_name("dns").is_some());
+        #[cfg(feature = "proto-tls")]
+        assert!(registry.get_by_name("tls").is_some());
+        #[cfg(feature = "proto-ssh")]
+        assert!(registry.get_by_name("ssh").is_some());
+        let _ = registry.len();
     }
 }

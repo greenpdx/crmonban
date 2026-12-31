@@ -63,7 +63,11 @@ impl IsolationForest {
             return 0.0;
         }
         let n = n as f32;
-        2.0 * (n.ln() + 0.5772156649) - 2.0 * (n - 1.0) / n
+        // Euler-Mascheroni constant. Written out because the std constant
+        // (f32::consts::EULER_GAMMA) is newer than some toolchains we build on.
+        #[allow(clippy::approx_constant, clippy::excessive_precision)]
+        const EULER_GAMMA: f32 = 0.577_215_66;
+        2.0 * (n.ln() + EULER_GAMMA) - 2.0 * (n - 1.0) / n
     }
 
     /// Score a single sample

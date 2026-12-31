@@ -89,9 +89,9 @@ impl SmbMatcher {
             }
 
             // Add pipe info
-            for pipe in smb.pipes.values() {
+            // Just the first one for now
+            if let Some(pipe) = smb.pipes.values().next() {
                 alert = alert.with_metadata("named_pipe", pipe.name.clone());
-                break; // Just first one for now
             }
 
             alerts.push(alert);
