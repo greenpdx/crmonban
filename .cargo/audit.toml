@@ -1,0 +1,33 @@
+# cargo-audit configuration.
+#
+# Each advisory below is a known, accepted gap with a reason and the work that
+# would close it. Remove an entry when its fix lands. Anything not listed here
+# fails the `audit` job in CI.
+
+[advisories]
+ignore = [
+    # maxminddb 0.24: unsound mmap open (2025-0132) and a decoding DoS on a
+    # crafted database file (2026-0712). Fixed in 0.31, whose lookup API
+    # changed (LookupResult, non-optional fields). src/ipfilter/filter/geoip.rs
+    # needs porting and there is no test database in the tree to verify it.
+    # Exposure today: none over the network. The input is a local database
+    # file, and the daemon never calls load_geoip().
+    "RUSTSEC-2025-0132",
+    "RUSTSEC-2026-0712",
+
+    # idna 0.4 via trust-dns-resolver 0.23, which is unmaintained (its
+    # successor is hickory-resolver). Punycode label confusion. Used only for
+    # reverse lookups in src/intel.rs. Closing it means moving to
+    # hickory-resolver.
+    "RUSTSEC-2024-0421",
+
+    # zip 1.1.4, pulled in only by the optional `ml-advanced` feature (burn).
+    # Not compiled in the default or lite builds. Fixed in zip 9, which needs a
+    # newer burn.
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+]

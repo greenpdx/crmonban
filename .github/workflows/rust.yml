@@ -5,18 +5,75 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  schedule:
+    # Weekly, so a new advisory against a pinned dependency is noticed even
+    # when nobody is pushing.
+    - cron: "17 6 * * 1"
 
 env:
   CARGO_TERM_COLOR: always
 
+# The previous workflow used `runs-on: debian-trixie`. No runner carries that
+# label, so every run sat queued for 24 hours and was cancelled: nothing was
+# ever built or tested. GitHub-hosted Ubuntu 24.04 builds the tree with the
+# packages installed below. If a self-hosted Debian runner is brought online,
+# change `runs-on` back.
+
 jobs:
   build:
-
-    runs-on: debian-trixie
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
     - uses: actions/checkout@v4
+
+    - name: Install system libraries
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libpcap-dev libnetfilter-queue-dev libnfnetlink-dev libdbus-1-dev
+
+    - name: Cache cargo registry and build
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+    # --locked everywhere: fail if Cargo.lock would have to change, so CI
+    # builds exactly the dependency versions that were reviewed.
     - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      run: cargo build --locked --lib --bins
+
+    # Debug builds carry integer-overflow checks, so the tests also exercise
+    # arithmetic that would wrap silently in a release build.
+    - name: Test
+      run: cargo test --locked
+
+    # Default lint levels: warnings are reported, deny-level lints fail.
+    - name: Clippy
+      run: cargo clippy --locked --lib --bins --tests
+
+    # Feeds malformed packets to every protocol parser and exits non-zero if
+    # any of them panics. A panic on the packet path aborts the release daemon.
+    - name: Protocol parser fuzz
+      run: cargo run --locked --bin proto_fuzz
+
+    - name: Lite build
+      run: cargo check --locked --no-default-features --features lite --bin crmonban
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install cargo-audit
+      run: cargo install cargo-audit --locked
+
+    # Fails on a known vulnerability in any crate in Cargo.lock.
+    - name: Audit dependencies
+      run: cargo audit
