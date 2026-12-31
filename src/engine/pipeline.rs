@@ -262,6 +262,9 @@ pub struct Pipeline {
     /// Per-flow verdict cache: short-circuits the stages for streams already
     /// judged bad (drop) or proven good (bypass). See `flow_disposition`.
     flow_cache: FlowVerdictCache,
+    /// Which fanout shard this pipeline serves (0 when the engine runs a single
+    /// capture). Only labels the PERF log line; nothing is routed by it.
+    shard: u16,
 }
 
 impl Pipeline {
@@ -283,7 +286,14 @@ impl Pipeline {
             db_writer: None,
             verdict_tx: None,
             flow_cache,
+            shard: 0,
         }
+    }
+
+    /// Label this pipeline with its fanout shard index (for the PERF line).
+    pub fn with_shard(mut self, shard: u16) -> Self {
+        self.shard = shard;
+        self
     }
 
     /// Set the database writer for event persistence
@@ -611,7 +621,8 @@ impl Pipeline {
                         0.0
                     };
                     info!(
-                        "PERF window={:.0}s pps={:.0} bps={:.0} lat_avg_us={:.1} lat_max_us={} eps={:.2} drops={} util={:.2} captured={} processed_total={}",
+                        "PERF shard={} window={:.0}s pps={:.0} bps={:.0} lat_avg_us={:.1} lat_max_us={} eps={:.2} drops={} util={:.2} captured={} processed_total={}",
+                        self.shard,
                         psecs,
                         perf_pkts as f64 / psecs,
                         perf_bytes as f64 / psecs,

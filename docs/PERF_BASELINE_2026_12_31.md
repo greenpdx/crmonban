@@ -193,7 +193,42 @@ After the cache the remaining profile is ip_filter (5.7 µs, 33%) and the
 AC scan itself on large payloads (WAN signatures 16.4 µs, 57%) — the next
 perf PRs' targets, after fanout.
 
-## 7. Reproduction
+## 7. NFQUEUE fanout (plan 2.3, same day)
+
+`packet_engine.workers` now means the number of NFQUEUE queues in nfqueue
+mode (0 = one per CPU, capped at 16), and `dpi.queue_count` does the same
+for the standalone DPI plane: the nft rule becomes
+`queue flags bypass to base-(base+N-1)` and one listener (engine shard:
+capture + pipeline + worker; DPI: listener + its own engine) binds each
+queue. Given a queue range the kernel picks the queue by hashing the
+SORTED address pair + protocol, so both directions of a connection always
+share a shard and flow state stays shard-local.
+
+Found the hard way, and now pinned by a test: nft's `fanout` FLAG is
+`NFT_QUEUE_FLAG_CPU_FANOUT` — it picks the queue by the CPU that processes
+the packet, which splits a connection's two directions across shards. With
+the flag set, the lab's two-way exfil read as one-way everywhere and the
+ban gate (correctly) refused to ban. The flag is not used; the plain range
+is.
+
+Verified in the lab (2-vCPU VM): DPI fanout 2 listeners on queues 110-111
+with the full battery + spoof test green; engine inline fanout smoke with
+2 shards on 100-101 (HTTP through inline verdicts, TRW scan ban fired from
+a shard, enforcement held, both queues served packets). Distribution is by
+host pair — with one attacker/one target the lab flood lands on one queue,
+and a 64 B two-source flood measured the same total split across queues as
+through one (~137 Mbit/s): at this VM's scale the box CPU is the ceiling,
+not the listener thread. Fanout's value is on multi-core boxes carrying
+many host pairs, where one listener/pipeline thread is the ceiling — the
+per-queue `user_dropped` counters in `/proc/net/netfilter/nfnetlink_queue`
+say when that point is reached. Per-SOURCE behavioral evidence spanning
+many destinations (network sweeps) divides across shards; thresholds are
+far below real volumes and the nft log monitor still sees everything
+unsharded. The verdict channel stays unbounded (the plan said "bound it"):
+a bounded channel can deadlock capture against pipeline — the reasoning is
+in the engine source.
+
+## 8. Reproduction
 
 ```sh
 # Record (on the gateway VM; generates the same mix):

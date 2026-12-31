@@ -225,6 +225,10 @@ impl Crmonban {
             if nfqueue_mode {
                 d.queue_num = config.packet_engine.nfqueue_num;
                 d.queue_until_decided = config.packet_engine.queue_until_decided;
+                // Fanout (plan 2.3): the queue rule must span exactly the
+                // queues the engine binds, so both sides resolve the count
+                // through the same helper.
+                d.queue_count = config.packet_engine.nfqueue_fanout();
             }
             Some(d)
         } else {
@@ -274,6 +278,10 @@ impl Crmonban {
             if nfqueue_mode {
                 d.queue_num = config.packet_engine.nfqueue_num;
                 d.queue_until_decided = config.packet_engine.queue_until_decided;
+                // Fanout (plan 2.3): the queue rule must span exactly the
+                // queues the engine binds, so both sides resolve the count
+                // through the same helper.
+                d.queue_count = config.packet_engine.nfqueue_fanout();
             }
             Some(d)
         } else {
@@ -1812,6 +1820,11 @@ async fn start_packet_engine(
         capture: CaptureConfig {
             method: capture_method,
             nfqueue_num: config.nfqueue_num,
+            // Fanout (plan 2.3): in nfqueue mode, packet_engine.workers is the
+            // number of queues/shards (0 = one per CPU), resolved by the same
+            // helper that sizes the nft `queue ... fanout` rule so the engine
+            // binds exactly the queues the kernel feeds.
+            queues: if is_nfqueue { config.nfqueue_fanout() } else { 1 },
             interface: config.interface.clone(),
             pcap_file: None,
             snaplen: config.snaplen,

@@ -1106,6 +1106,18 @@ pub struct DpiConfig {
     #[serde(default = "default_dpi_queue")]
     pub queue_num: u16,
 
+    /// Number of NFQUEUE queues to fan packets out over (plan 2.3). 1 = single
+    /// queue (the historical behavior). N > 1 installs the queue rule as
+    /// `queue flags bypass to queue_num-(queue_num+N-1)` and runs one DPI listener
+    /// (or one engine capture+pipeline shard, in packet-engine nfqueue mode)
+    /// per queue. Given a queue range the kernel picks the queue by a hash of
+    /// the SORTED address pair + protocol, so both directions of a connection
+    /// always land on the same shard — per-flow ordering and the two-way ban
+    /// gate hold per shard. (The nft `fanout` FLAG is never set: that one is
+    /// per-CPU and splits a connection's directions.) 0 = one queue per CPU.
+    #[serde(default = "default_dpi_queue_count")]
+    pub queue_count: u16,
+
     /// Number of initial packets to inspect per connection (legacy first-N mode;
     /// used only when queue_until_decided is false)
     #[serde(default = "default_dpi_packet_count")]
@@ -1199,6 +1211,26 @@ fn default_dpi_queue() -> u16 {
     100
 }
 
+fn default_dpi_queue_count() -> u16 {
+    1
+}
+
+/// Resolve a configured fanout count to the number of queues actually used:
+/// 0 means one per CPU; anything is clamped to [1, MAX_NFQUEUE_FANOUT], and to
+/// what still fits in u16 queue numbers above `base`.
+pub fn effective_fanout(requested: u16, base: u16) -> u16 {
+    /// More shards than this stops buying throughput (each shard is a full
+    /// capture + pipeline or DPI listener) and multiplies per-shard detector
+    /// state; cap hard so a typo cannot ask for thousands of queues.
+    const MAX_NFQUEUE_FANOUT: u16 = 16;
+    let auto = std::thread::available_parallelism()
+        .map(|p| p.get() as u16)
+        .unwrap_or(1);
+    let n = if requested == 0 { auto } else { requested };
+    let room = u16::MAX - base; // highest count whose last queue id still fits
+    n.clamp(1, MAX_NFQUEUE_FANOUT).min(room.max(1))
+}
+
 fn default_dpi_packet_count() -> u8 {
     8 // Minimum needed to capture full TLS handshake
 }
@@ -1237,6 +1269,7 @@ impl Default for DpiConfig {
         Self {
             enabled: false,
             queue_num: default_dpi_queue(),
+            queue_count: default_dpi_queue_count(),
             packets_per_conn: default_dpi_packet_count(),
             queue_until_decided: true,
             queue_l4protos: default_queue_l4protos(),
@@ -2018,6 +2051,18 @@ fn default_perf_interval_secs() -> u64 {
     60
 }
 
+impl PacketEngineConfig {
+    /// Number of NFQUEUE queues (= capture+pipeline shards) the engine runs in
+    /// nfqueue mode: `workers` resolved by `effective_fanout` (0 = one per
+    /// CPU, clamped). In passive modes (af_packet/pcap) the engine always runs
+    /// one capture, whatever `workers` says — N passive captures on one
+    /// interface would see every packet N times.
+    pub fn nfqueue_fanout(&self) -> u16 {
+        let requested = u16::try_from(self.workers).unwrap_or(u16::MAX);
+        effective_fanout(requested, self.nfqueue_num)
+    }
+}
+
 impl Default for PacketEngineConfig {
     fn default() -> Self {
         Self {
@@ -2055,6 +2100,23 @@ mod tests {
         let config = Config::default();
         assert!(config.services.contains_key("ssh"));
         assert_eq!(config.nftables.table_name, "crmonban");
+        // Fanout default: one queue, exactly the historical behavior.
+        assert_eq!(config.dpi.queue_count, 1);
+    }
+
+    /// 0 = one queue per CPU; everything is clamped to [1, 16] and to queue
+    /// ids that still fit in u16 above the base queue number.
+    #[test]
+    fn effective_fanout_resolves_and_clamps() {
+        assert_eq!(effective_fanout(1, 100), 1);
+        assert_eq!(effective_fanout(4, 100), 4);
+        assert_eq!(effective_fanout(999, 100), 16);
+        let auto = effective_fanout(0, 100);
+        assert!((1..=16).contains(&auto));
+        // Near the top of the u16 queue-id space the count shrinks so
+        // base + count - 1 cannot overflow.
+        assert_eq!(effective_fanout(16, u16::MAX - 2), 2);
+        assert_eq!(effective_fanout(5, u16::MAX), 1);
     }
 
     #[test]

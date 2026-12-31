@@ -169,9 +169,21 @@ pub struct PacketEngine {
     shutdown_tx: Option<tokio::sync::broadcast::Sender<()>>,
     /// Optional database writer for event persistence
     db_writer: Option<BatchedWriterHandle>,
-    /// Capture thread handle, joined on stop() so in-flight verdicts drain
-    /// before the queue is closed.
-    capture_handle: Option<std::thread::JoinHandle<()>>,
+    /// Capture thread handles (one per shard), joined on stop() so in-flight
+    /// verdicts drain before the queues are closed.
+    capture_handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// How many capture+pipeline shards a capture config actually runs (plan 2.3).
+/// NFQUEUE honours `queues` — the kernel fans packets out over that many
+/// queues, hashing the sorted address pair + protocol so both directions of a
+/// connection share a shard. Passive captures (af_packet/pcap/dummy) always
+/// run one: N captures on one interface would each see every packet.
+fn effective_shards(config: &capture::CaptureConfig) -> u16 {
+    match config.method {
+        CaptureMethod::Nfqueue => config.queues.max(1),
+        _ => 1,
+    }
 }
 
 impl PacketEngine {
@@ -184,7 +196,7 @@ impl PacketEngine {
             event_tx: None,
             shutdown_tx: None,
             db_writer: None,
-            capture_handle: None,
+            capture_handles: Vec::new(),
         }
     }
 
@@ -235,57 +247,90 @@ impl PacketEngine {
         let (shutdown_tx, _shutdown_rx) = tokio::sync::broadcast::channel(1);
         self.shutdown_tx = Some(shutdown_tx.clone());
 
-        // Create packet channel
-        let (packet_tx, packet_rx) = crossbeam_channel::bounded::<Packet>(
-            self.config.pipeline.buffer_size,
-        );
-
-        // Create verdict channel: pipeline -> capture thread, (packet_id, accept).
-        // Unbounded on purpose: the async pipeline must never block issuing a
-        // verdict, or it would deadlock against the bounded packet channel above
-        // (capture blocked sending a packet, pipeline blocked sending a verdict).
-        // The capture thread drains this before each blocking packet send, so in
-        // steady state the backlog stays small (~NFQUEUE depth); it can grow
-        // transiently during a packet-send stall, bounded by packets the pipeline
-        // processed meanwhile.
-        let (verdict_tx, verdict_rx) = crossbeam_channel::unbounded::<(u64, bool, bool)>();
-
         // Create event channel if not provided
         let event_tx = self.event_tx.clone().unwrap_or_else(|| {
             let (tx, _rx) = mpsc::channel(1000);
             tx
         });
 
-        // Create pipeline with optional database writer
-        let mut pipeline = Pipeline::new(
-            self.config.pipeline.clone(),
-            packet_rx,
-            event_tx.clone(),
-        );
-        if let Some(ref writer) = self.db_writer {
-            pipeline = pipeline.with_db_writer(writer.clone());
-        }
-        // Route inline ACCEPT/DROP verdicts back to the capture (NFQUEUE).
-        pipeline = pipeline.with_verdict_sink(verdict_tx);
-
         // Create action executor
         let _action_executor = ActionExecutor::new(self.config.action.clone());
 
-        // Clone shared state for tasks
-        let state = self.state.clone();
-        let stats = self.stats.clone();
+        // Fanout (plan 2.3): one capture + pipeline + worker set per shard.
+        // Shard i binds NFQUEUE (nfqueue_num + i); the matching nftables rule
+        // `queue flags bypass to base-(base+N-1)` spreads traffic across the
+        // shards, with both directions of a connection always on the same shard
+        // (given a queue range the kernel hashes the sorted address pair +
+        // protocol; the per-CPU `fanout` flag is never set). Each shard's flow
+        // and detector state is therefore complete for the flows it sees, and
+        // no state is shared between shards. Per-SOURCE behavioral evidence
+        // against several targets does get divided across shards; the detector
+        // thresholds are far below real scan/flood volumes, and the nft
+        // log-monitor path sees everything unsharded. Passive captures always
+        // run one shard (N captures on one interface each see every packet).
+        let shards = effective_shards(&self.config.capture);
+        if shards < self.config.capture.queues {
+            warn!(
+                "capture method {:?} is passive; running 1 capture, not {} (fanout needs nfqueue)",
+                self.config.capture.method, self.config.capture.queues
+            );
+        }
+        if shards > 1 {
+            info!(
+                "NFQUEUE fanout: {} shards on queues {}-{}",
+                shards,
+                self.config.capture.nfqueue_num,
+                self.config.capture.nfqueue_num.saturating_add(shards - 1),
+            );
+        }
 
-        // Start capture thread
-        let capture_config = self.config.capture.clone();
-        let capture_packet_tx = packet_tx.clone();
-        let capture_state = state.clone();
-        let capture_stats = stats.clone();
-        // The engine's DetectionEvent channel, for the capture's inline L2 tap
-        // (af_packet only). Clone here so the blocking capture thread can emit
-        // ARP/DHCP/RA findings onto the same bridge as every other detection.
-        let capture_l2_event_tx = event_tx.clone();
+        for shard in 0..shards {
+            // Per-shard packet channel (bounded: backpressure to the kernel).
+            let (packet_tx, packet_rx) = crossbeam_channel::bounded::<Packet>(
+                self.config.pipeline.buffer_size,
+            );
 
-        self.capture_handle = Some(std::thread::spawn(move || {
+            // Per-shard verdict channel: pipeline -> capture thread,
+            // (packet_id, accept, mark). Unbounded on purpose — the plan's
+            // "bound the verdict channel" is deliberately not done: the
+            // pipeline must never block issuing a verdict while its capture
+            // thread is blocked sending it a packet, or the pair deadlocks.
+            // The capture thread drains this before each blocking packet send,
+            // so in steady state the backlog stays small (~NFQUEUE depth); it
+            // can grow transiently during a packet-send stall, bounded by
+            // packets the pipeline processed meanwhile.
+            let (verdict_tx, verdict_rx) =
+                crossbeam_channel::unbounded::<(u64, bool, bool)>();
+
+            // Create pipeline with optional database writer
+            let mut pipeline = Pipeline::new(
+                self.config.pipeline.clone(),
+                packet_rx,
+                event_tx.clone(),
+            )
+            .with_shard(shard);
+            if let Some(ref writer) = self.db_writer {
+                pipeline = pipeline.with_db_writer(writer.clone());
+            }
+            // Route inline ACCEPT/DROP verdicts back to this shard's capture.
+            pipeline = pipeline.with_verdict_sink(verdict_tx);
+
+            // Start capture thread
+            let mut capture_config = self.config.capture.clone();
+            capture_config.nfqueue_num =
+                capture_config.nfqueue_num.saturating_add(shard);
+            let capture_packet_tx = packet_tx;
+            let capture_state = self.state.clone();
+            let capture_stats = self.stats.clone();
+            // The engine's DetectionEvent channel, for the capture's inline L2
+            // tap (af_packet only). Clone here so the blocking capture thread
+            // can emit ARP/DHCP/RA findings onto the same bridge as every other
+            // detection.
+            let capture_l2_event_tx = event_tx.clone();
+
+            let capture_handle = std::thread::Builder::new()
+                .name(format!("engine-capture-{shard}"))
+                .spawn(move || {
             match capture::create_capture(&capture_config) {
                 Ok(mut capture) => {
                     info!("Capture started: {:?}", capture_config.method);
@@ -296,6 +341,12 @@ impl PacketEngine {
                     if let Some(l2_cfg) = capture_config.l2_detection.clone() {
                         capture.enable_l2_detection(capture_l2_event_tx, l2_cfg);
                     }
+
+                    // Shard-local cadence + last-seen kernel drop total, so N
+                    // shards each ADD their drop delta to the shared stat
+                    // instead of overwriting each other's totals.
+                    let mut local_captured = 0u64;
+                    let mut last_drop_total = 0u64;
 
                     loop {
                         // Check if should stop
@@ -328,15 +379,20 @@ impl PacketEngine {
                         match next {
                             Ok(Some(packet)) => {
                                 {
+                                    local_captured += 1;
                                     let mut cs = capture_stats.write();
                                     cs.packets_captured += 1;
                                     // Refresh the kernel drop counter periodically (it
                                     // is the keep-up signal: drops > 0 means the engine
                                     // can't inspect everything the wire carries). Cheap
-                                    // but not free, so poll every 1024 packets.
-                                    if cs.packets_captured % 1024 == 0 {
+                                    // but not free, so poll every 1024 packets —
+                                    // per shard, adding this queue's delta.
+                                    if local_captured % 1024 == 0 {
                                         let cap = capture.stats();
-                                        cs.packets_dropped = cap.dropped + cap.if_dropped;
+                                        let total = cap.dropped + cap.if_dropped;
+                                        cs.packets_dropped +=
+                                            total.saturating_sub(last_drop_total);
+                                        last_drop_total = total;
                                     }
                                 }
 
@@ -423,12 +479,14 @@ impl PacketEngine {
                     *capture_state.write() = EngineState::Error;
                 }
             }
-        }));
+        })
+                .map_err(|e| anyhow::anyhow!("failed to spawn capture thread: {}", e))?;
+            self.capture_handles.push(capture_handle);
 
-        // Start worker pool
-        let worker_config = self.config.worker.clone();
-        let pipeline_state = state.clone();
-        let pipeline_stats = stats.clone();
+            // Start this shard's worker pool + pipeline loop
+            let worker_config = self.config.worker.clone();
+            let pipeline_state = self.state.clone();
+            let pipeline_stats = self.stats.clone();
 
         // Pipeline::run blocks on crossbeam recv_timeout between awaits, so on a
         // shared tokio worker it pins one executor thread inside a single poll —
@@ -439,9 +497,9 @@ impl PacketEngine {
         // sends then wake the bridge cross-thread, onto the main runtime's
         // stealable global queue. The thread exits when the capture thread closes
         // the packet channel (recv_timeout returns Disconnected).
-        std::thread::Builder::new()
-            .name("engine-pipeline".into())
-            .spawn(move || {
+            std::thread::Builder::new()
+                .name(format!("engine-pipeline-{shard}"))
+                .spawn(move || {
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -474,11 +532,12 @@ impl PacketEngine {
                     }
                 }
             })
-            .map_err(|e| anyhow::anyhow!("failed to spawn pipeline thread: {}", e))?;
+                .map_err(|e| anyhow::anyhow!("failed to spawn pipeline thread: {}", e))?;
+        }
 
         // Update state to running
         *self.state.write() = EngineState::Running;
-        info!("Packet engine started");
+        info!("Packet engine started ({} shard(s))", shards);
 
         Ok(())
     }
@@ -502,10 +561,16 @@ impl PacketEngine {
         // verdicts during the drain. Termination is guaranteed by the capture
         // thread's 5s drain deadline, NOT by pipeline liveness — keep that
         // deadline as the load-bearing backstop so stop() can never hang.
-        if let Some(handle) = self.capture_handle.take() {
-            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
-        } else {
+        let handles = std::mem::take(&mut self.capture_handles);
+        if handles.is_empty() {
             tokio::time::sleep(Duration::from_millis(500)).await;
+        } else {
+            let _ = tokio::task::spawn_blocking(move || {
+                for handle in handles {
+                    let _ = handle.join();
+                }
+            })
+            .await;
         }
 
         // Update state
@@ -564,5 +629,25 @@ mod tests {
         let engine = PacketEngine::default();
         let stats = engine.stats();
         assert_eq!(stats.packets_captured, 0);
+    }
+
+    /// Fanout shards apply only to NFQUEUE; a passive capture must run exactly
+    /// one shard however many queues are configured (N passive captures on one
+    /// interface would each see every packet), and queues = 0 still means one.
+    #[test]
+    fn fanout_shards_only_for_nfqueue() {
+        let mut c = capture::CaptureConfig {
+            method: CaptureMethod::Nfqueue,
+            queues: 4,
+            ..Default::default()
+        };
+        assert_eq!(effective_shards(&c), 4);
+        c.method = CaptureMethod::AfPacket;
+        assert_eq!(effective_shards(&c), 1);
+        c.method = CaptureMethod::Pcap;
+        assert_eq!(effective_shards(&c), 1);
+        c.method = CaptureMethod::Nfqueue;
+        c.queues = 0;
+        assert_eq!(effective_shards(&c), 1);
     }
 }
