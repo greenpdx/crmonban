@@ -87,9 +87,13 @@ are within 10%, and Count-Min never under counts.
 A cgroup listed in `crmonban_conn_policy` may only connect to entries in
 `crmonban_conn_allow`. Value 1 enforces, value 2 only reports. Allow entries match
 address plus port, then address with port 0 (any port), then port with an all zero
-address (any address). The cgroup id is the inode number of the cgroup directory,
-so for a systemd service it is `stat -c %i /sys/fs/cgroup/system.slice/openemr.service`.
-See `test_lab.sh` for the byte layout of the key.
+address (any address). The cgroup id is the FULL 64-bit kernfs id of the cgroup
+directory — what `bpf_get_current_cgroup_id()` returns — not the bare inode
+number, which is only its lower 32 bits and stops matching once the kernfs slot
+has been reused (the upper half is a generation counter). Get it from the
+directory's file handle (`name_to_handle_at`); `cgid_of` in `test_lab.sh` shows
+how, and the loader's `--trust-cgroup` resolves ids the same way. See
+`test_lab.sh` for the byte layout of the key.
 
 ## Monban side
 
@@ -136,7 +140,12 @@ Install
 
 Edit `--iface` and `--allow` in `crmonban-bpf.service` first.
 
-## Not tested here
+## Lab status
 
-The build sandbox blocks the bpf() syscall, so these have compiled and type-checked
-but not yet passed the kernel verifier. Run `test_lab.sh` on the Monban VM first.
+Verifier bring-up done (2026-12-31, Debian 13 / kernel 6.12, BPF LSM active):
+both objects load, attach and pass the verifier; `test_lab.sh` passes 28/28.
+End-to-end with the daemon on the Monban VM: a TRW scan ban appears in
+`crmonban_blacklist`, XDP drops the source at the NIC (`R_BLOCK_V4` counts it),
+the ban survives a loader restart, the reconcile repairs out-of-band changes,
+and a CLI `unban`/`flush` clears the map immediately (synchronous mirror).
+Details in `docs/EBPF_BRINGUP_2026_12_31.md`.
