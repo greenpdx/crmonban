@@ -462,11 +462,13 @@ impl DpiEngine {
         };
 
         // Extract ports from TCP header
-        let (src_port, dst_port) = match &packet.transport {
+        let (src_port, dst_port, is_rst) = match &packet.transport {
             Some(transport) => {
                 use etherparse::TransportSlice;
                 match transport {
-                    TransportSlice::Tcp(tcp) => (tcp.source_port(), tcp.destination_port()),
+                    TransportSlice::Tcp(tcp) => {
+                        (tcp.source_port(), tcp.destination_port(), tcp.rst())
+                    }
                     _ => return (Verdict::Accept, None),
                 }
             }
@@ -505,10 +507,17 @@ impl DpiEngine {
         });
 
         conn_state.packets_seen = conn_state.packets_seen.saturating_add(1);
-        if is_forward {
-            conn_state.fwd_seen = true;
-        } else {
-            conn_state.bwd_seen = true;
+        // An RST is not evidence of a conversation: a spoofed packet to a
+        // closed port reflects one off the victim's server, and counting it
+        // would hand a patient spoofer two-way status on its next packet.
+        // (A challenge-ACK reflected off an open port is the residual hole;
+        // the engine path's handshake-state gate does not share it.)
+        if !is_rst {
+            if is_forward {
+                conn_state.fwd_seen = true;
+            } else {
+                conn_state.bwd_seen = true;
+            }
         }
         let two_way = conn_state.fwd_seen && conn_state.bwd_seen;
 
@@ -1160,6 +1169,25 @@ mod tests {
         assert!(matches!(verdict, Verdict::Drop));
         let (_, _, two_way) = report.expect("detection must be reported");
         assert!(two_way, "a two-way conversation is ban-eligible");
+
+        // A reflected RST is not a conversation: a spoofed packet to a closed
+        // port bounces one off the victim's server, and it must not make the
+        // spoofed source ban-eligible.
+        let mut engine = make_engine();
+        let rst_reply = {
+            let builder =
+                etherparse::PacketBuilder::ipv4([198, 18, 77, 10], [198, 18, 66, 10], 64)
+                    .tcp(80, 43212, 1, 64240)
+                    .rst();
+            let mut pkt = Vec::with_capacity(builder.size(1));
+            builder.write(&mut pkt, &[0u8]).unwrap();
+            pkt
+        };
+        engine.process_packet(&rst_reply);
+        let (verdict, report) = engine.process_packet(&attack);
+        assert!(matches!(verdict, Verdict::Drop));
+        let (_, _, two_way) = report.expect("detection must be reported");
+        assert!(!two_way, "an RST reply must not grant two-way status");
     }
 
     #[test]
