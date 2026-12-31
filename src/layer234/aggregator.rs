@@ -70,6 +70,12 @@ impl Aggregator {
         None
     }
 
+    /// Number of sources with an open window. Each holds that source's packets
+    /// until the window is finalized.
+    pub fn open_windows(&self) -> usize {
+        self.windows.len()
+    }
+
     pub fn flush(&mut self) -> Vec<AggregatedWindow> {
         let src_ips: Vec<IpAddr> = self.windows.keys().copied().collect();
         let mut results = Vec::new();

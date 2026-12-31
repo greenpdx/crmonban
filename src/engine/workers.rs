@@ -276,6 +276,26 @@ fn record_ssl_connection(
     }
 }
 
+/// Whether a flow counts as established for `flow:established` rules.
+///
+/// - TCP: the handshake completed (state `Established`).
+/// - UDP: packets have been seen in both directions. UDP has no handshake, so a
+///   reply is the only evidence the peer is real. A one-way datagram does not
+///   count, which keeps a single spoofed packet from matching an `established`
+///   rule.
+///
+/// This used to be TCP `Established` only, so no UDP rule with
+/// `flow:established` could ever match. (`Flow::is_established` is not used
+/// here: it is true for a UDP flow from its first packet.)
+fn signature_flow_established(flow: &crate::core::Flow) -> bool {
+    use crate::core::FlowState as State;
+    match flow.state {
+        State::Established => true,
+        State::UdpActive => flow.fwd_packets > 0 && flow.bwd_packets > 0,
+        _ => false,
+    }
+}
+
 /// Longest prefix of `s` that is at most `max_bytes` long and ends on a char
 /// boundary, with control characters escaped.
 ///
@@ -990,7 +1010,7 @@ impl WorkerThread {
                     // Build flow state from analysis
                     let flow_state = if let Some(ref flow) = analysis.flow {
                         FlowState {
-                            established: flow.state == crate::core::FlowState::Established,
+                            established: signature_flow_established(flow),
                             // Direction of THIS packet, as set by the flow
                             // tracker. This used to be `fwd_packets >
                             // bwd_packets`, a packet-count guess that reversed
@@ -1360,6 +1380,61 @@ impl WorkerThread {
         self.layer234_detector.flush_all_collect().await
     }
 
+    /// Close the layer 2-4 windows that have aged out and judge what they
+    /// report.
+    ///
+    /// A source's window is otherwise finalized only when a later packet from
+    /// the SAME source crosses its boundary. A scanner that sends one burst and
+    /// stops never sends that packet, so its window was never examined and its
+    /// packets stayed in memory. Call this on a timer with the current wall
+    /// clock in nanoseconds (the clock `Packet::timestamp_ns` uses).
+    ///
+    /// Returns one group per source: its events, and whether the alert analyzer
+    /// decided to block, the same decision it makes for events raised inline.
+    pub async fn sweep_layer234(&mut self, now_ns: u64) -> Vec<(Vec<DetectionEvent>, bool)> {
+        let events = self.layer234_detector.flush_expired_collect(now_ns).await;
+        if events.is_empty() {
+            return Vec::new();
+        }
+
+        // Group by source, keeping first-seen order.
+        let mut order: Vec<std::net::IpAddr> = Vec::new();
+        let mut by_source: std::collections::HashMap<std::net::IpAddr, Vec<DetectionEvent>> =
+            std::collections::HashMap::new();
+        for event in events {
+            by_source
+                .entry(event.src_ip)
+                .or_insert_with(|| {
+                    order.push(event.src_ip);
+                    Vec::new()
+                })
+                .push(event);
+        }
+
+        let mut out = Vec::with_capacity(order.len());
+        for src_ip in order {
+            let events = by_source.remove(&src_ip).unwrap_or_default();
+            // There is no packet to judge, only the window's findings. Give the
+            // analyzer a carrier with the right addresses so its confidence,
+            // severity and per-source threshold rules apply unchanged.
+            let carrier =
+                Packet::new(0, src_ip, events[0].dst_ip, crate::core::IpProtocol::Tcp, "");
+            let mut analysis = PacketAnalysis::new(carrier);
+            for event in events {
+                analysis.add_event(event);
+            }
+            self.alert_analyzer.analyze(&mut analysis).await;
+            let blocking = analysis.verdict.is_blocking();
+            out.push((analysis.events, blocking));
+        }
+        out
+    }
+
+    /// Number of sources with an open layer 2-4 window.
+    pub fn layer234_open_windows(&self) -> usize {
+        self.layer234_detector.open_windows()
+    }
+
     /// Block an IP address in the filter
     pub fn block_ip(&mut self, ip: std::net::IpAddr, reason: String) {
         self.ipfilter_worker.ip_filter_mut().block(ip, reason);
@@ -1574,6 +1649,21 @@ impl WorkerPool {
             events.extend(worker.flush_layer234().await);
         }
         events
+    }
+
+    /// Close aged-out layer 2-4 windows on every worker. See
+    /// [`WorkerThread::sweep_layer234`].
+    pub async fn sweep_layer234(&mut self, now_ns: u64) -> Vec<(Vec<DetectionEvent>, bool)> {
+        let mut out = Vec::new();
+        for worker in &mut self.workers {
+            out.extend(worker.sweep_layer234(now_ns).await);
+        }
+        out
+    }
+
+    /// Sources with an open layer 2-4 window, across all workers.
+    pub fn layer234_open_windows(&self) -> usize {
+        self.workers.iter().map(|w| w.layer234_open_windows()).sum()
     }
 
     /// Get mutable reference to first worker (for testing)
@@ -2008,6 +2098,143 @@ mod tests {
         assert!(
             events.iter().any(|e| e.message.contains("TEST server token")),
             "to_client rule missed a server packet: {:?}",
+            events
+        );
+    }
+
+    /// Regression: a scan that stops was never reported. The scan detector
+    /// judges a source's window only when a later packet from that source
+    /// crosses the window boundary, and nothing closed windows on a timer, so a
+    /// source that sent a burst and went quiet left its window open forever
+    /// (and its packets held in memory).
+    #[tokio::test]
+    async fn stopped_scan_is_reported_by_the_window_sweep() {
+        let mut pool = WorkerPool::default();
+        let config = config_single_stage(PipelineStage::Layer234Detect);
+        let scanner: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+
+        // One burst: SYNs to 300 ports, then silence.
+        let mut last_ts = 0u64;
+        let mut inline_scan_events = 0;
+        for port in 1..=300u16 {
+            let packet = make_tcp_packet("203.0.113.9", "192.168.1.10", 40000, port, syn_flags());
+            last_ts = packet.timestamp_ns();
+            let events = pool.process(packet, &config).await;
+            inline_scan_events += events
+                .iter()
+                .filter(|e| matches!(e.event_type, DetectionType::PortScan))
+                .count();
+        }
+        assert_eq!(inline_scan_events, 0, "the window is still open, nothing to report yet");
+        assert_eq!(pool.layer234_open_windows(), 1);
+
+        // Before the window has aged out, a sweep leaves it alone.
+        assert!(pool.sweep_layer234(last_ts + 1_000_000_000).await.is_empty());
+        assert_eq!(pool.layer234_open_windows(), 1);
+
+        // 11 seconds on (the window is 10 s), with no further packet from the
+        // scanner, the sweep closes the window and reports the scan.
+        let swept = pool.sweep_layer234(last_ts + 11_000_000_000).await;
+        let scan_events: Vec<_> = swept
+            .iter()
+            .flat_map(|(events, _)| events.iter())
+            .filter(|e| matches!(e.event_type, DetectionType::PortScan) && e.src_ip == scanner)
+            .collect();
+        assert!(!scan_events.is_empty(), "stopped scan was not reported: {:?}", swept);
+
+        // Each group is one source, and carries the analyzer's decision.
+        for (events, _blocking) in &swept {
+            assert!(!events.is_empty());
+            assert!(events.iter().all(|e| e.src_ip == events[0].src_ip));
+        }
+
+        // The window is gone: memory is released and nothing is reported twice.
+        assert_eq!(pool.layer234_open_windows(), 0);
+        assert!(pool.sweep_layer234(last_ts + 30_000_000_000).await.is_empty());
+    }
+
+    /// The sweep must not disturb a source that is still inside its window.
+    #[tokio::test]
+    async fn window_sweep_leaves_quiet_benign_sources_unreported() {
+        let mut pool = WorkerPool::default();
+        let config = config_single_stage(PipelineStage::Layer234Detect);
+
+        // A few packets of one ordinary connection.
+        let mut last_ts = 0u64;
+        for flags in [syn_flags(), ack_flags(), ack_psh_flags(), ack_flags()] {
+            let packet = make_tcp_packet("10.0.0.5", "192.168.1.10", 40000, 443, flags);
+            last_ts = packet.timestamp_ns();
+            pool.process(packet, &config).await;
+        }
+
+        let swept = pool.sweep_layer234(last_ts + 11_000_000_000).await;
+        assert!(swept.is_empty(), "benign source reported: {:?}", swept);
+        assert_eq!(pool.layer234_open_windows(), 0, "its window is still released");
+    }
+
+    fn make_udp_payload_packet(src: &str, dst: &str, src_port: u16, dst_port: u16, payload: &[u8]) -> Packet {
+        let mut packet = Packet::new(0, src.parse().unwrap(), dst.parse().unwrap(), IpProtocol::Udp, "lo");
+        if let Some(udp) = packet.udp_mut() {
+            udp.src_port = src_port;
+            udp.dst_port = dst_port;
+            udp.payload = payload.to_vec();
+        }
+        packet.raw_len = 28 + payload.len() as u32;
+        packet
+    }
+
+    /// Regression: `flow:established` could never match on UDP. The signature
+    /// stage called a flow established only in TCP state `Established`.
+    ///
+    /// For UDP it now means traffic has been seen in both directions. A single
+    /// one-way datagram does not count: that is the property that keeps a
+    /// spoofed packet from matching an `established` rule.
+    #[tokio::test]
+    async fn udp_flow_established_rule_matches_once_both_directions_are_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("test.rules"),
+            "alert udp any any -> any any (msg:\"TEST udp established\"; \
+             flow:established; content:\"UDPTOKEN\"; sid:9900003; rev:1;)\n\
+             alert udp any any -> any any (msg:\"TEST udp any state\"; \
+             content:\"UDPTOKEN\"; sid:9900004; rev:1;)\n",
+        )
+        .unwrap();
+
+        let mut pool = WorkerPool::new(WorkerConfig {
+            rules_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        });
+        let mut config = PipelineConfig::default();
+        config.enable_ipfilter = false;
+        config.enable_layer234 = false;
+        config.enable_flows = true;
+        config.enable_signatures = true;
+
+        let (client, server) = ("10.0.0.5", "192.168.1.10");
+        let fired = |events: &[DetectionEvent], msg: &str| events.iter().any(|e| e.message.contains(msg));
+
+        // First datagram, one way only: not established. The rule without the
+        // flow option shows the content itself does match.
+        let pkt = make_udp_payload_packet(client, server, 40000, 5000, b"xx UDPTOKEN xx");
+        let events = pool.process(pkt, &config).await;
+        assert!(fired(&events, "TEST udp any state"), "{:?}", events);
+        assert!(
+            !fired(&events, "TEST udp established"),
+            "a one-way datagram matched an established rule: {:?}",
+            events
+        );
+
+        // The server answers.
+        let pkt = make_udp_payload_packet(server, client, 5000, 40000, b"reply");
+        pool.process(pkt, &config).await;
+
+        // Both directions seen: the established rule fires now.
+        let pkt = make_udp_payload_packet(client, server, 40000, 5000, b"xx UDPTOKEN xx");
+        let events = pool.process(pkt, &config).await;
+        assert!(
+            fired(&events, "TEST udp established"),
+            "established rule missed on a two-way UDP flow: {:?}",
             events
         );
     }
