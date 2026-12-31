@@ -24,7 +24,6 @@ tokio = { version = "1.52", features = ["full"] }
 
 # File watching
 notify = "8.2"
-notify-debouncer-mini = "0.7"
 
 # Pattern matching
 regex = { version = "1.12", features = ["std"] }
@@ -158,7 +157,6 @@ webpki-roots = "1.0"
 x509-parser = "0.18"
 time = "0.3"
 pem = "3.0"
-pnet = "0.35.0"
 
 [[bin]]
 name = "crmonban"
