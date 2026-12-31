@@ -1,3 +1,21 @@
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 use anyhow::{Context, Result};
 use etherparse::SlicedPacket;
 use nfq::{Queue, Verdict};
@@ -174,7 +192,7 @@ const REPORT_SUPPRESS_SECS: u64 = 60;
 /// Short loggable form of matched bytes: literal when printable, hex when not.
 fn hex_snippet(bytes: &[u8]) -> String {
     if bytes.iter().all(|b| matches!(b, 0x20..=0x7e)) {
-        String::from_utf8_lossy(&bytes[..bytes.len().min(100)]).into_owned()
+        String::from_utf8_lossy(bytes.get(..bytes.len().min(100)).unwrap_or(bytes)).into_owned()
     } else {
         bytes
             .iter()
@@ -268,6 +286,9 @@ impl DpiEngine {
     }
 
     /// Embedded default rules (compiled into binary)
+    // Init-time only, parsing a compile-time constant: a broken embedded rules
+    // file must fail loud at startup, never per packet.
+    #[allow(clippy::expect_used)]
     fn default_rules() -> DpiRulesFile {
         toml::from_str(include_str!("../data/dpi_rules.toml"))
             .expect("Default DPI rules must be valid TOML")
@@ -326,7 +347,7 @@ impl DpiEngine {
     /// fail this, which keeps text-protocol regexes off byte soup where
     /// sequences like `$( ... )` occur by chance.
     fn is_mostly_printable(data: &[u8]) -> bool {
-        let sample = &data[..data.len().min(512)];
+        let sample = data.get(..data.len().min(512)).unwrap_or(data);
         if sample.is_empty() {
             return false;
         }
@@ -343,30 +364,27 @@ impl DpiEngine {
     /// so they are only meaningful inside the offered-cipher list itself.
     fn tls_client_hello_ciphers(payload: &[u8]) -> Option<&[u8]> {
         // TLS record header: handshake(0x16), version 3.0..3.4
-        if payload.len() < 5 || payload[0] != 0x16 || payload[1] != 0x03 || payload[2] > 0x04 {
+        let [0x16, 0x03, minor, _, _] = *payload.first_chunk::<5>()? else {
+            return None;
+        };
+        if minor > 0x04 {
             return None;
         }
-        let hs = &payload[5..];
+        let hs = payload.get(5..)?;
         // Handshake header: ClientHello(0x01) + 3-byte length
-        if hs.len() < 4 || hs[0] != 0x01 {
+        if hs.first() != Some(&0x01) {
             return None;
         }
         // Body: version(2) random(32) session_id(1+n) cipher_suites(2+m)
-        let body = &hs[4..];
-        if body.len() < 35 {
+        let body = hs.get(4..)?;
+        let sid_len = usize::from(*body.get(34)?);
+        let cs_off = 35usize.checked_add(sid_len)?;
+        let cs_len = usize::from(u16::from_be_bytes(*body.get(cs_off..)?.first_chunk::<2>()?));
+        if cs_len == 0 {
             return None;
         }
-        let sid_len = body[34] as usize;
-        let cs_off = 35 + sid_len;
-        if body.len() < cs_off + 2 {
-            return None;
-        }
-        let cs_len = u16::from_be_bytes([body[cs_off], body[cs_off + 1]]) as usize;
-        let start = cs_off + 2;
-        if cs_len == 0 || body.len() < start + cs_len {
-            return None;
-        }
-        Some(&body[start..start + cs_len])
+        let start = cs_off.checked_add(2)?;
+        body.get(start..start.checked_add(cs_len)?)
     }
 
     /// Inspect a packet payload for threats
@@ -374,11 +392,9 @@ impl DpiEngine {
         let mut matches = Vec::new();
 
         // Limit payload size
-        let inspect_data = if payload.len() > self.config.max_payload_bytes {
-            &payload[..self.config.max_payload_bytes]
-        } else {
-            payload
-        };
+        let inspect_data = payload
+            .get(..self.config.max_payload_bytes)
+            .unwrap_or(payload);
 
         let text_like = Self::is_mostly_printable(inspect_data);
         let tls_ciphers = Self::tls_client_hello_ciphers(inspect_data);

@@ -184,8 +184,8 @@ impl LongTermProfile {
         let drift = self.ewma.as_ref().map(|r| euclidean(&v, r));
         match self.ewma {
             Some(ref mut r) => {
-                for i in 0..LONGTERM_DIM {
-                    r[i] = 0.8 * r[i] + 0.2 * v[i];
+                for (r, v) in r.iter_mut().zip(v.iter()) {
+                    *r = 0.8 * *r + 0.2 * v;
                 }
             }
             None => self.ewma = Some(v),
@@ -265,7 +265,10 @@ fn interval_stats(sorted_times: &[u64]) -> (f32, f32) {
     }
     let gaps: Vec<f32> = sorted_times
         .windows(2)
-        .map(|w| (w[1].saturating_sub(w[0])) as f32 / 1e9)
+        .filter_map(|w| match w {
+            [a, b] => Some(b.saturating_sub(*a) as f32 / 1e9),
+            _ => None,
+        })
         .collect();
     let n = gaps.len() as f32;
     let mean = gaps.iter().sum::<f32>() / n;

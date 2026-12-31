@@ -7,6 +7,24 @@
 //! - ID index for O(1) lookup by flow ID
 //! - Inline hints on hot paths
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 use std::collections::HashMap;
 use std::time::Instant;
 

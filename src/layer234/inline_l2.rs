@@ -96,9 +96,15 @@ impl L2Inspector {
 
         // ARP is not IP, so etherparse's IP-oriented slicing won't carry it —
         // dispatch directly off the ethertype.
-        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        let Some(&[hi, lo]) = frame.get(12..14) else {
+            return Vec::new();
+        };
+        let ethertype = u16::from_be_bytes([hi, lo]);
         if ethertype == ETHERTYPE_ARP {
-            return self.inspect_arp(&frame[ETH_HDR_LEN..]);
+            let Some(arp) = frame.get(ETH_HDR_LEN..) else {
+                return Vec::new();
+            };
+            return self.inspect_arp(arp);
         }
 
         // DHCP (IPv4/UDP 67/68) and RA (IPv6/ICMPv6 type 134) ride normal IP

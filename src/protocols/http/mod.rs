@@ -2,6 +2,24 @@
 //!
 //! Parses HTTP/1.x requests and responses and matches Suricata rules.
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 pub mod types;
 pub mod state;
 pub mod parser;
@@ -109,12 +127,10 @@ impl ProtocolAnalyzer for HttpAnalyzer {
                         HttpTransaction {
                             request: Some(request),
                             response: None,
-                            timestamp_request: Some(
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap()
-                                    .as_millis() as u64
-                            ),
+                            timestamp_request: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map(|d| d.as_millis() as u64),
                             timestamp_response: None,
                         }
                     } else {
@@ -136,12 +152,10 @@ impl ProtocolAnalyzer for HttpAnalyzer {
                             request: None,
                             response: Some(response),
                             timestamp_request: None,
-                            timestamp_response: Some(
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap()
-                                    .as_millis() as u64
-                            ),
+                            timestamp_response: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map(|d| d.as_millis() as u64),
                         }
                     } else {
                         return None;

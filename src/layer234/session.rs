@@ -150,7 +150,9 @@ impl StreamBuffer {
     fn consume_pending(&mut self) {
         while let Some((&seq, _)) = self.pending.first_key_value() {
             if seq == self.next_seq {
-                let data = self.pending.remove(&seq).unwrap();
+                let Some(data) = self.pending.remove(&seq) else {
+                    break;
+                };
                 self.data.extend_from_slice(&data);
                 self.next_seq = seq.wrapping_add(data.len() as u32);
             } else if self.seq_before(seq, self.next_seq) {

@@ -109,6 +109,9 @@ impl WindowStats {
     }
 
     fn extract_port_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         // Only analyze OUTBOUND packets (where packet src_ip matches window src_ip)
         // This gives us the ports the source is targeting, not ephemeral response ports
         let ports: Vec<u16> = self
@@ -127,28 +130,31 @@ impl WindowStats {
         let port_entropy = calculate_entropy(&ports);
 
         // 0: Port entropy (normalized to 0-1)
-        out[0] = (port_entropy / 16.0).min(1.0);
+        *o0 = (port_entropy / 16.0).min(1.0);
 
         // 1: Unique port count (normalized, assuming max ~65535)
-        out[1] = (unique_ports.len() as f32 / 1000.0).min(1.0);
+        *o1 = (unique_ports.len() as f32 / 1000.0).min(1.0);
 
         // 2: Min port (normalized)
-        out[2] = *ports.iter().min().unwrap_or(&0) as f32 / 65535.0;
+        *o2 = *ports.iter().min().unwrap_or(&0) as f32 / 65535.0;
 
         // 3: Max port (normalized)
-        out[3] = *ports.iter().max().unwrap_or(&0) as f32 / 65535.0;
+        *o3 = *ports.iter().max().unwrap_or(&0) as f32 / 65535.0;
     }
 
     fn extract_timing_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         if self.packets.len() < 2 {
             return;
         }
 
         let mut intervals: Vec<f64> = Vec::new();
-        for i in 1..self.packets.len() {
-            let delta = self.packets[i]
+        for (prev, cur) in self.packets.iter().zip(self.packets.iter().skip(1)) {
+            let delta = cur
                 .timestamp_ns()
-                .saturating_sub(self.packets[i - 1].timestamp_ns()) as f64;
+                .saturating_sub(prev.timestamp_ns()) as f64;
             intervals.push(delta);
         }
 
@@ -159,22 +165,25 @@ impl WindowStats {
         // Count bursts (intervals < 1ms)
         let burst_count = intervals.iter().filter(|&&x| x < 1_000_000.0).count();
 
-        let duration_ms = (self.end_time_ns - self.start_time_ns) as f64 / 1_000_000.0;
+        let duration_ms = self.end_time_ns.saturating_sub(self.start_time_ns) as f64 / 1_000_000.0;
 
         // 4: Mean inter-packet interval (normalized to 0-1, assuming max 1s)
-        out[0] = ((mean / 1_000_000_000.0) as f32).min(1.0);
+        *o0 = ((mean / 1_000_000_000.0) as f32).min(1.0);
 
         // 5: Interval variance (normalized)
-        out[1] = ((variance.sqrt() / 1_000_000_000.0) as f32).min(1.0);
+        *o1 = ((variance.sqrt() / 1_000_000_000.0) as f32).min(1.0);
 
         // 6: Burst ratio
-        out[2] = burst_count as f32 / intervals.len() as f32;
+        *o2 = burst_count as f32 / intervals.len() as f32;
 
         // 7: Duration (normalized to 0-1, assuming max 60s window)
-        out[3] = ((duration_ms / 60_000.0) as f32).min(1.0);
+        *o3 = ((duration_ms / 60_000.0) as f32).min(1.0);
     }
 
     fn extract_target_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let dst_ips: Vec<IpAddr> = self.packets.iter().map(|p| p.dst_ip()).collect();
         let unique_ips: HashSet<IpAddr> = dst_ips.iter().copied().collect();
 
@@ -182,14 +191,14 @@ impl WindowStats {
         let sequential_ratio = calculate_sequential_ip_ratio(&dst_ips);
 
         // 8: Unique destination IPs (normalized)
-        out[0] = (unique_ips.len() as f32 / 100.0).min(1.0);
+        *o0 = (unique_ips.len() as f32 / 100.0).min(1.0);
 
         // 9: IP distribution entropy
         let ip_entropy = calculate_ip_entropy(&dst_ips);
-        out[1] = (ip_entropy / 8.0).min(1.0);
+        *o1 = (ip_entropy / 8.0).min(1.0);
 
         // 10: Sequential IP ratio (sweep detection)
-        out[2] = sequential_ratio;
+        *o2 = sequential_ratio;
 
         // 11: Subnet spread (how many /24s)
         let subnets: HashSet<u32> = dst_ips
@@ -202,10 +211,13 @@ impl WindowStats {
                 }
             })
             .collect();
-        out[3] = (subnets.len() as f32 / 50.0).min(1.0);
+        *o3 = (subnets.len() as f32 / 50.0).min(1.0);
     }
 
     fn extract_tcp_flag_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         // Only analyze OUTBOUND TCP packets
         // For localhost traffic (src_ip == dst_ip), use port-based direction detection:
         // - Outbound: high src_port (ephemeral) targeting low dst_port
@@ -241,19 +253,22 @@ impl WindowStats {
         let fin_count = tcp_packets.iter().filter(|t| t.flags.fin).count();
 
         // 12: SYN ratio (high = scan)
-        out[0] = syn_count as f32 / total;
+        *o0 = syn_count as f32 / total;
 
         // 13: SYN-ACK ratio (low with high SYN = stealth scan)
-        out[1] = synack_count as f32 / total;
+        *o1 = synack_count as f32 / total;
 
         // 14: RST ratio
-        out[2] = rst_count as f32 / total;
+        *o2 = rst_count as f32 / total;
 
         // 15: FIN ratio
-        out[3] = fin_count as f32 / total;
+        *o3 = fin_count as f32 / total;
     }
 
     fn extract_tcp_connection_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         // Track connections bidirectionally by destination port
         // We need to correlate outbound SYN with inbound SYN-ACK/RST
         let mut connections: HashMap<u16, ConnectionState> = HashMap::new();
@@ -298,20 +313,20 @@ impl WindowStats {
         let half_open = connections.values().filter(|c| c.is_half_open()).count();
 
         // 16: Connection success rate
-        out[0] = complete as f32 / connections.len().max(1) as f32;
+        *o0 = complete as f32 / connections.len().max(1) as f32;
 
         // 17: Half-open ratio (high = SYN scan)
-        out[1] = half_open as f32 / connections.len().max(1) as f32;
+        *o1 = half_open as f32 / connections.len().max(1) as f32;
 
         // 18: Handshake complete ratio
-        out[2] = connections
+        *o2 = connections
             .values()
             .filter(|c| c.syn_seen && c.synack_seen && c.ack_seen)
             .count() as f32
             / connections.len().max(1) as f32;
 
         // 19: RST after SYN ratio (port closed responses)
-        out[3] = connections
+        *o3 = connections
             .values()
             .filter(|c| c.syn_seen && c.rst_seen && !c.synack_seen)
             .count() as f32
@@ -319,6 +334,9 @@ impl WindowStats {
     }
 
     fn extract_tcp_behavior_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         // Only analyze OUTBOUND TCP packets for behavior analysis
         let tcp_packets: Vec<_> = self
             .packets
@@ -339,7 +357,7 @@ impl WindowStats {
             .iter()
             .filter(|t| self.auth_ports.contains(&t.dst_port))
             .count();
-        out[0] = auth_port_count as f32 / total;
+        *o0 = auth_port_count as f32 / total;
 
         // 21: Single port concentration (high = brute force or normal service usage)
         // Count connections per destination port
@@ -348,18 +366,21 @@ impl WindowStats {
             *port_counts.entry(tcp.dst_port).or_default() += 1;
         }
         let max_port_count = port_counts.values().max().copied().unwrap_or(0);
-        out[1] = max_port_count as f32 / total;
+        *o1 = max_port_count as f32 / total;
 
         // 22: Xmas scan indicator
         let xmas_count = tcp_packets.iter().filter(|t| t.flags.is_xmas()).count();
-        out[2] = xmas_count as f32 / total;
+        *o2 = xmas_count as f32 / total;
 
         // 23: Null scan indicator
         let null_count = tcp_packets.iter().filter(|t| t.flags.is_null()).count();
-        out[3] = null_count as f32 / total;
+        *o3 = null_count as f32 / total;
     }
 
     fn extract_udp_pattern_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let udp_packets: Vec<_> = self.packets.iter().filter(|p| p.layer4.as_udp().is_some()).collect();
         let icmp_packets: Vec<_> = self.packets.iter().filter_map(|p| p.layer4.as_icmp()).collect();
 
@@ -377,10 +398,10 @@ impl WindowStats {
 
         // 24: Response ratio (low = scan)
         // In a scan, we send many UDP packets but get few responses
-        out[0] = 1.0 - (unreachable_count as f32 / total).min(1.0);
+        *o0 = 1.0 - (unreachable_count as f32 / total).min(1.0);
 
         // 25: ICMP unreachable ratio
-        out[1] = unreachable_count as f32 / total;
+        *o1 = unreachable_count as f32 / total;
 
         // 26: Payload size variance
         let sizes: Vec<f32> = udp_packets
@@ -389,14 +410,17 @@ impl WindowStats {
             .collect();
         let mean_size = sizes.iter().sum::<f32>() / sizes.len() as f32;
         let variance = sizes.iter().map(|s| (s - mean_size).powi(2)).sum::<f32>() / sizes.len() as f32;
-        out[2] = (variance.sqrt() / 1000.0).min(1.0);
+        *o2 = (variance.sqrt() / 1000.0).min(1.0);
 
         // 27: Empty payload ratio
         let empty_count = udp_packets.iter().filter(|p| p.payload_len() == 0).count();
-        out[3] = empty_count as f32 / total;
+        *o3 = empty_count as f32 / total;
     }
 
     fn extract_udp_service_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let udp_packets: Vec<_> = self.packets.iter().filter_map(|p| p.layer4.as_udp()).collect();
 
         if udp_packets.is_empty() {
@@ -407,25 +431,28 @@ impl WindowStats {
 
         // 28: DNS ratio (port 53)
         let dns_count = udp_packets.iter().filter(|u| u.dst_port == 53).count();
-        out[0] = dns_count as f32 / total;
+        *o0 = dns_count as f32 / total;
 
         // 29: NTP ratio (port 123)
         let ntp_count = udp_packets.iter().filter(|u| u.dst_port == 123).count();
-        out[1] = ntp_count as f32 / total;
+        *o1 = ntp_count as f32 / total;
 
         // 30: SSDP ratio (port 1900)
         let ssdp_count = udp_packets.iter().filter(|u| u.dst_port == 1900).count();
-        out[2] = ssdp_count as f32 / total;
+        *o2 = ssdp_count as f32 / total;
 
         // 31: Other services ratio
         let other_count = udp_packets
             .iter()
             .filter(|u| u.dst_port != 53 && u.dst_port != 123 && u.dst_port != 1900)
             .count();
-        out[3] = other_count as f32 / total;
+        *o3 = other_count as f32 / total;
     }
 
     fn extract_udp_amplification_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let udp_packets: Vec<_> = self.packets.iter().filter(|p| p.layer4.as_udp().is_some()).collect();
 
         if udp_packets.is_empty() {
@@ -449,14 +476,14 @@ impl WindowStats {
             / outbound_sizes.len().max(1) as f32;
         let avg_in = inbound_sizes.iter().sum::<usize>() as f32
             / inbound_sizes.len().max(1) as f32;
-        out[0] = if avg_out > 0.0 {
+        *o0 = if avg_out > 0.0 {
             (avg_in / avg_out / 10.0).min(1.0)
         } else {
             0.0
         };
 
         // 33: Reflection score (many responses from few requests)
-        out[1] = if !outbound_sizes.is_empty() {
+        *o1 = if !outbound_sizes.is_empty() {
             (inbound_sizes.len() as f32 / outbound_sizes.len() as f32 / 10.0).min(1.0)
         } else {
             0.0
@@ -465,14 +492,14 @@ impl WindowStats {
         // 34: Amplification factor estimate
         let total_out: usize = outbound_sizes.iter().sum();
         let total_in: usize = inbound_sizes.iter().sum();
-        out[2] = if total_out > 0 {
+        *o2 = if total_out > 0 {
             (total_in as f32 / total_out as f32 / 100.0).min(1.0)
         } else {
             0.0
         };
 
         // 35: Spoof likelihood (based on asymmetric traffic)
-        out[3] = if outbound_sizes.len() > inbound_sizes.len() * 10 {
+        *o3 = if outbound_sizes.len() > inbound_sizes.len() * 10 {
             1.0
         } else {
             0.0
@@ -480,6 +507,9 @@ impl WindowStats {
     }
 
     fn extract_icmp_type_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let icmp_packets: Vec<_> = self.packets.iter().filter_map(|p| p.layer4.as_icmp()).collect();
 
         if icmp_packets.is_empty() {
@@ -493,31 +523,34 @@ impl WindowStats {
             .iter()
             .filter(|i| i.icmp_type == 8 || i.icmp_type == 128)
             .count();
-        out[0] = echo_req as f32 / total;
+        *o0 = echo_req as f32 / total;
 
         // 37: Echo reply ratio (type 0 for v4, 129 for v6)
         let echo_reply = icmp_packets
             .iter()
             .filter(|i| i.icmp_type == 0 || i.icmp_type == 129)
             .count();
-        out[1] = echo_reply as f32 / total;
+        *o1 = echo_reply as f32 / total;
 
         // 38: Destination unreachable ratio (type 3 for v4, 1 for v6)
         let unreachable = icmp_packets
             .iter()
             .filter(|i| i.icmp_type == 3 || i.icmp_type == 1)
             .count();
-        out[2] = unreachable as f32 / total;
+        *o2 = unreachable as f32 / total;
 
         // 39: Time exceeded ratio (type 11 for v4, 3 for v6)
         let time_exceeded = icmp_packets
             .iter()
             .filter(|i| i.icmp_type == 11 || i.icmp_type == 3)
             .count();
-        out[3] = time_exceeded as f32 / total;
+        *o3 = time_exceeded as f32 / total;
     }
 
     fn extract_icmp_pattern_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let icmp_packets: Vec<_> = self.packets.iter().filter_map(|p| p.layer4.as_icmp()).collect();
 
         if icmp_packets.is_empty() {
@@ -537,22 +570,25 @@ impl WindowStats {
             .collect();
 
         // 40: Ping sweep score (many sequential IPs getting echo requests)
-        out[0] = calculate_sequential_ip_ratio(&echo_req_dsts);
+        *o0 = calculate_sequential_ip_ratio(&echo_req_dsts);
 
         // 41: Traceroute score (incrementing TTLs with time exceeded responses)
         let ttls: Vec<u8> = self.packets.iter().map(|p| p.ttl).collect();
-        out[1] = calculate_incrementing_ttl_ratio(&ttls);
+        *o1 = calculate_incrementing_ttl_ratio(&ttls);
 
         // 42: TTL variance
         let ttl_variance = calculate_variance(&ttls.iter().map(|&t| t as f32).collect::<Vec<_>>());
-        out[2] = (ttl_variance / 64.0).min(1.0);
+        *o2 = (ttl_variance / 64.0).min(1.0);
 
         // 43: ICMP code entropy
         let codes: Vec<u8> = icmp_packets.iter().map(|i| i.code).collect();
-        out[3] = (calculate_byte_entropy(&codes) / 8.0).min(1.0);
+        *o3 = (calculate_byte_entropy(&codes) / 8.0).min(1.0);
     }
 
     fn extract_icmp_timing_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let icmp_packets: Vec<_> = self
             .packets
             .iter()
@@ -565,10 +601,10 @@ impl WindowStats {
 
         // Calculate intervals between ICMP packets
         let mut intervals: Vec<f64> = Vec::new();
-        for i in 1..icmp_packets.len() {
-            let delta = icmp_packets[i]
+        for (prev, cur) in icmp_packets.iter().zip(icmp_packets.iter().skip(1)) {
+            let delta = cur
                 .timestamp_ns()
-                .saturating_sub(icmp_packets[i - 1].timestamp_ns()) as f64;
+                .saturating_sub(prev.timestamp_ns()) as f64;
             intervals.push(delta);
         }
 
@@ -578,16 +614,16 @@ impl WindowStats {
 
         // 44: Ping interval regularity (low variance = automated tool)
         let cv = if mean > 0.0 { variance.sqrt() / mean } else { 1.0 };
-        out[0] = 1.0 - (cv as f32).min(1.0);
+        *o0 = 1.0 - (cv as f32).min(1.0);
 
         // 45: Sweep speed (packets per second)
-        let duration_s = (self.end_time_ns - self.start_time_ns) as f64 / 1_000_000_000.0;
+        let duration_s = self.end_time_ns.saturating_sub(self.start_time_ns) as f64 / 1_000_000_000.0;
         let pps = if duration_s > 0.0 {
             icmp_packets.len() as f64 / duration_s
         } else {
             0.0
         };
-        out[1] = (pps as f32 / 1000.0).min(1.0);
+        *o1 = (pps as f32 / 1000.0).min(1.0);
 
         // 46: Host discovery rate (unique IPs per second)
         let unique_dsts: HashSet<IpAddr> = icmp_packets.iter().map(|p| p.dst_ip()).collect();
@@ -596,7 +632,7 @@ impl WindowStats {
         } else {
             0.0
         };
-        out[2] = (ips_per_sec as f32 / 100.0).min(1.0);
+        *o2 = (ips_per_sec as f32 / 100.0).min(1.0);
 
         // 47: Response rate (echo replies / echo requests)
         let requests = icmp_packets
@@ -615,7 +651,7 @@ impl WindowStats {
                     .unwrap_or(false)
             })
             .count();
-        out[3] = if requests > 0 {
+        *o3 = if requests > 0 {
             replies as f32 / requests as f32
         } else {
             0.0
@@ -623,6 +659,9 @@ impl WindowStats {
     }
 
     fn extract_tls_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let tls_packets: Vec<_> = self.packets.iter().filter(|p| p.tls.is_some()).collect();
 
         if tls_packets.is_empty() {
@@ -632,7 +671,7 @@ impl WindowStats {
         let total = self.packets.len() as f32;
 
         // 48: TLS packet ratio
-        out[0] = tls_packets.len() as f32 / total;
+        *o0 = tls_packets.len() as f32 / total;
 
         // 49: ClientHello ratio (indicates connection initiation)
         let client_hellos = tls_packets
@@ -644,14 +683,14 @@ impl WindowStats {
                     .unwrap_or(false)
             })
             .count();
-        out[1] = client_hellos as f32 / tls_packets.len() as f32;
+        *o1 = client_hellos as f32 / tls_packets.len() as f32;
 
         // 50: Handshake packet ratio
         let handshakes = tls_packets
             .iter()
             .filter(|p| p.tls.as_ref().map(|t| t.is_handshake).unwrap_or(false))
             .count();
-        out[2] = handshakes as f32 / tls_packets.len().max(1) as f32;
+        *o2 = handshakes as f32 / tls_packets.len().max(1) as f32;
 
         // 51: Unique JA3 fingerprint ratio (many unique = scanner enumeration)
         let unique_ja3: HashSet<_> = tls_packets
@@ -659,10 +698,13 @@ impl WindowStats {
             .filter_map(|p| p.tls.as_ref())
             .filter_map(|t| t.ja3_hash.as_ref())
             .collect();
-        out[3] = (unique_ja3.len() as f32 / tls_packets.len() as f32).min(1.0);
+        *o3 = (unique_ja3.len() as f32 / tls_packets.len() as f32).min(1.0);
     }
 
     fn extract_tls_version_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let tls_packets: Vec<_> = self
             .packets
             .iter()
@@ -694,13 +736,13 @@ impl WindowStats {
             .count();
 
         // 52: TLS 1.0 ratio (old, often used by scanners)
-        out[0] = tls10 as f32 / total;
+        *o0 = tls10 as f32 / total;
 
         // 53: TLS 1.1 ratio
-        out[1] = tls11 as f32 / total;
+        *o1 = tls11 as f32 / total;
 
         // 54: TLS 1.2+ ratio (modern)
-        out[2] = (tls12 + tls13) as f32 / total;
+        *o2 = (tls12 + tls13) as f32 / total;
 
         // 55: Version diversity (entropy of versions)
         let mut version_counts: HashMap<&str, usize> = HashMap::new();
@@ -716,10 +758,13 @@ impl WindowStats {
                 version_entropy -= p * p.log2();
             }
         }
-        out[3] = (version_entropy / 2.0).min(1.0); // Normalize
+        *o3 = (version_entropy / 2.0).min(1.0); // Normalize
     }
 
     fn extract_tls_sni_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         // Get TLS packets with handshake type 0x01 (ClientHello)
         let tls_packets: Vec<_> = self
             .packets
@@ -735,31 +780,34 @@ impl WindowStats {
 
         // 56: SNI present ratio
         let with_sni = tls_packets.iter().filter(|t| t.sni.is_some()).count();
-        out[0] = with_sni as f32 / total;
+        *o0 = with_sni as f32 / total;
 
         // 57: Unique SNI ratio (many unique = enumeration)
         let unique_snis: HashSet<_> = tls_packets
             .iter()
             .filter_map(|t| t.sni.as_ref())
             .collect();
-        out[1] = (unique_snis.len() as f32 / total.max(1.0)).min(1.0);
+        *o1 = (unique_snis.len() as f32 / total.max(1.0)).min(1.0);
 
         // 58: Unique JA3 hash ratio (fingerprint diversity)
         let unique_ja3: HashSet<_> = tls_packets
             .iter()
             .filter_map(|t| t.ja3_hash.as_ref())
             .collect();
-        out[2] = (unique_ja3.len() as f32 / total.max(1.0)).min(1.0);
+        *o2 = (unique_ja3.len() as f32 / total.max(1.0)).min(1.0);
 
         // 59: ServerHello ratio (handshake_type 0x02)
         let server_hellos = tls_packets
             .iter()
             .filter(|t| t.handshake_type == Some(0x02))
             .count();
-        out[3] = server_hellos as f32 / total;
+        *o3 = server_hellos as f32 / total;
     }
 
     fn extract_tls_behavior_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let tls_packets: Vec<_> = self.packets.iter().filter(|p| p.tls.is_some()).collect();
 
         if tls_packets.len() < 2 {
@@ -768,10 +816,10 @@ impl WindowStats {
 
         // Calculate TLS connection patterns
         let mut intervals: Vec<f64> = Vec::new();
-        for i in 1..tls_packets.len() {
-            let delta = tls_packets[i]
+        for (prev, cur) in tls_packets.iter().zip(tls_packets.iter().skip(1)) {
+            let delta = cur
                 .timestamp_ns()
-                .saturating_sub(tls_packets[i - 1].timestamp_ns()) as f64;
+                .saturating_sub(prev.timestamp_ns()) as f64;
             intervals.push(delta);
         }
 
@@ -781,20 +829,20 @@ impl WindowStats {
 
         // 60: TLS timing regularity (low variance = automated)
         let cv = if mean > 0.0 { variance.sqrt() / mean } else { 1.0 };
-        out[0] = 1.0 - (cv as f32).min(1.0);
+        *o0 = 1.0 - (cv as f32).min(1.0);
 
         // 61: TLS connections per second
-        let duration_s = (self.end_time_ns - self.start_time_ns) as f64 / 1_000_000_000.0;
+        let duration_s = self.end_time_ns.saturating_sub(self.start_time_ns) as f64 / 1_000_000_000.0;
         let tps = if duration_s > 0.0 {
             tls_packets.len() as f64 / duration_s
         } else {
             0.0
         };
-        out[1] = (tps as f32 / 100.0).min(1.0);
+        *o1 = (tps as f32 / 100.0).min(1.0);
 
         // 62: Unique TLS destinations
         let unique_dsts: HashSet<_> = tls_packets.iter().map(|p| p.dst_ip()).collect();
-        out[2] = (unique_dsts.len() as f32 / 50.0).min(1.0);
+        *o2 = (unique_dsts.len() as f32 / 50.0).min(1.0);
 
         // 63: Failed TLS ratio (RST after TLS handshake start)
         let failed = self
@@ -805,7 +853,7 @@ impl WindowStats {
                     && p.layer4.as_tcp().map(|t| t.flags.rst).unwrap_or(false)
             })
             .count();
-        out[3] = failed as f32 / tls_packets.len() as f32;
+        *o3 = failed as f32 / tls_packets.len() as f32;
     }
 
     /// Extract DoS-specific rate-based features (indices 64-71)
@@ -820,6 +868,9 @@ impl WindowStats {
     /// - 70: ICMP flood score (echo rate to single target)
     /// - 71: Connection exhaustion score
     fn extract_dos_rate_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3, o4, o5, o6, o7] = out else {
+            return;
+        };
         if self.packets.is_empty() {
             return;
         }
@@ -837,11 +888,11 @@ impl WindowStats {
 
         // 64: Packets per second (normalized, max 100,000 pps for flood)
         let pps = total_packets / duration_s;
-        out[0] = (pps / 100_000.0).min(1.0) as f32;
+        *o0 = (pps / 100_000.0).min(1.0) as f32;
 
         // 65: Bytes per second (normalized, max 1 Gbps = 125 MB/s)
         let bps = total_bytes as f64 / duration_s;
-        out[1] = (bps / 125_000_000.0).min(1.0) as f32;
+        *o1 = (bps / 125_000_000.0).min(1.0) as f32;
 
         // 66: New connections per second (SYN packets / duration)
         let syn_count = self
@@ -855,7 +906,7 @@ impl WindowStats {
             })
             .count() as f64;
         let conn_rate = syn_count / duration_s;
-        out[2] = (conn_rate / 10_000.0).min(1.0) as f32; // Normalize to 10k/s max
+        *o2 = (conn_rate / 10_000.0).min(1.0) as f32; // Normalize to 10k/s max
 
         // 67: Half-open ratio at high volume (meaningful only during potential floods)
         let tcp_packets: Vec<_> = self
@@ -874,7 +925,7 @@ impl WindowStats {
             // High SYN without SYN-ACK at high volume = SYN flood indicator
             if syn_only > 0 {
                 let completion_ratio = syn_ack as f32 / syn_only as f32;
-                out[3] = 1.0 - completion_ratio.min(1.0);
+                *o3 = 1.0 - completion_ratio.min(1.0);
             }
         }
 
@@ -889,8 +940,8 @@ impl WindowStats {
         } else {
             0.0
         };
-        let tcp_flood_score = (out[0] * 0.4 + out[2] * 0.3 + out[3] * 0.3) * syn_ratio;
-        out[4] = tcp_flood_score.min(1.0);
+        let tcp_flood_score = (*o0 * 0.4 + *o2 * 0.3 + *o3 * 0.3) * syn_ratio;
+        *o4 = tcp_flood_score.min(1.0);
 
         // 69: UDP flood score (combined packet + byte rate for UDP traffic)
         let udp_packets: Vec<_> = self
@@ -908,7 +959,7 @@ impl WindowStats {
 
             let udp_flood_score = ((udp_pps / 100_000.0).min(1.0) * 0.5
                 + (udp_bps / 125_000_000.0).min(1.0) * 0.5) as f32;
-            out[5] = udp_flood_score * udp_ratio;
+            *o5 = udp_flood_score * udp_ratio;
         }
 
         // 70: ICMP flood score (echo rate to single/few targets)
@@ -935,15 +986,15 @@ impl WindowStats {
             let icmp_rate = echo_requests as f64 / duration_s;
             let icmp_flood_score =
                 (icmp_rate / 50_000.0).min(1.0) as f32 * target_concentration as f32;
-            out[6] = icmp_flood_score;
+            *o6 = icmp_flood_score;
         }
 
         // 71: Connection exhaustion score (high connection rate + high half-open)
         // Different from SYN flood: focuses on resource exhaustion at lower rates
-        if out[2] > 0.05 && out[3] > 0.5 {
+        if *o2 > 0.05 && *o3 > 0.5 {
             // Connection rate > 500/s and half-open > 50%
-            let exhaustion_score = out[2] * 0.4 + out[3] * 0.6;
-            out[7] = exhaustion_score.min(1.0);
+            let exhaustion_score = *o2 * 0.4 + *o3 * 0.6;
+            *o7 = exhaustion_score.min(1.0);
         }
     }
 
@@ -959,6 +1010,9 @@ impl WindowStats {
     /// ARP feature extraction requires raw packet capture with ethertype 0x0806.
     /// This method provides placeholder features based on available Ethernet MAC data.
     fn extract_arp_features(&self, out: &mut [f32]) {
+        let [_, _, o2, o3] = out else {
+            return;
+        };
         // ARP packets operate at Layer 2 and don't go through the IP stack
         // The current Packet structure captures IP-layer packets, so we can only
         // analyze MAC address patterns from Ethernet headers as a proxy
@@ -975,10 +1029,10 @@ impl WindowStats {
         }
 
         // 72: Reserved for ARP request ratio (requires raw capture)
-        // out[0] = 0.0; (default)
+        // *o0 = 0.0; (default)
 
         // 73: Reserved for gratuitous ARP ratio (requires raw capture)
-        // out[1] = 0.0; (default)
+        // *o1 = 0.0; (default)
 
         // 74: MAC address diversity (proxy for binding changes)
         // Track unique source MACs per destination IP
@@ -992,7 +1046,7 @@ impl WindowStats {
             }
         }
         let multi_mac_targets = ip_src_macs.values().filter(|macs| macs.len() > 3).count();
-        out[2] = (multi_mac_targets as f32 / ip_src_macs.len().max(1) as f32).min(1.0);
+        *o2 = (multi_mac_targets as f32 / ip_src_macs.len().max(1) as f32).min(1.0);
 
         // 75: IPs per source MAC (many different IPs from single MAC = suspicious)
         let mut mac_dst_ips: HashMap<[u8; 6], HashSet<IpAddr>> = HashMap::new();
@@ -1005,7 +1059,7 @@ impl WindowStats {
             }
         }
         let max_ips_per_mac = mac_dst_ips.values().map(|ips| ips.len()).max().unwrap_or(0);
-        out[3] = (max_ips_per_mac as f32 / 20.0).min(1.0);
+        *o3 = (max_ips_per_mac as f32 / 20.0).min(1.0);
     }
 
     /// Extract DHCP-based features for detecting DHCP starvation/rogue servers (indices 76-79)
@@ -1019,6 +1073,9 @@ impl WindowStats {
     /// Note: Full DHCP parsing requires raw packet data. This method uses
     /// UDP port-based detection as a proxy for DHCP traffic patterns.
     fn extract_dhcp_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         // DHCP runs on UDP port 67 (server) / 68 (client)
         let dhcp_packets: Vec<_> = self
             .packets
@@ -1047,7 +1104,7 @@ impl WindowStats {
                 p.layer4.as_udp().map(|u| u.dst_port == 67).unwrap_or(false)
             })
             .count();
-        out[0] = client_count as f32 / total;
+        *o0 = client_count as f32 / total;
 
         // 77: Unique requesting MACs (normalized)
         let unique_macs: HashSet<[u8; 6]> = dhcp_packets
@@ -1055,7 +1112,7 @@ impl WindowStats {
             .filter_map(|p| p.ethernet.as_ref())
             .map(|e| e.src_mac)
             .collect();
-        out[1] = (unique_macs.len() as f32 / 50.0).min(1.0);
+        *o1 = (unique_macs.len() as f32 / 50.0).min(1.0);
 
         // 78: Unique DHCP server sources (responses from port 67)
         let server_ips: HashSet<IpAddr> = dhcp_packets
@@ -1065,13 +1122,13 @@ impl WindowStats {
             })
             .map(|p| p.src_ip())
             .collect();
-        out[2] = (server_ips.len() as f32 / 3.0).min(1.0);
+        *o2 = (server_ips.len() as f32 / 3.0).min(1.0);
 
         // 79: DHCP request rate (packets per second)
         let duration_s = (self.end_time_ns.saturating_sub(self.start_time_ns)) as f64 / 1_000_000_000.0;
         if duration_s > 0.001 {
             let rps = total as f64 / duration_s;
-            out[3] = (rps / 100.0).min(1.0) as f32;
+            *o3 = (rps / 100.0).min(1.0) as f32;
         }
     }
 
@@ -1086,6 +1143,9 @@ impl WindowStats {
     /// Note: Full entropy calculation requires raw packet data.
     /// This method uses packet-level metrics as proxies.
     fn extract_icmp_tunnel_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         let icmp_packets: Vec<_> = self
             .packets
             .iter()
@@ -1107,7 +1167,7 @@ impl WindowStats {
             .sum();
         let avg_payload = total_payload as f32 / icmp_packets.len() as f32;
         // Normalize: 64 bytes is normal, >256 is very suspicious
-        out[0] = ((avg_payload - 64.0).max(0.0) / 192.0).min(1.0);
+        *o0 = ((avg_payload - 64.0).max(0.0) / 192.0).min(1.0);
 
         // 81: Payload size variance as entropy proxy
         // High variance in payload sizes can indicate data tunneling
@@ -1123,7 +1183,7 @@ impl WindowStats {
         } else {
             0.0
         };
-        out[1] = entropy_proxy;
+        *o1 = entropy_proxy;
 
         // 82: Echo request/reply asymmetry
         let echo_requests = icmp_packets
@@ -1151,15 +1211,15 @@ impl WindowStats {
         } else {
             0.0
         };
-        out[2] = asymmetry;
+        *o2 = asymmetry;
 
         // 83: Timing regularity (low variance in inter-packet intervals = tunnel)
         if icmp_packets.len() >= 3 {
             let mut intervals: Vec<f64> = Vec::new();
-            for i in 1..icmp_packets.len() {
-                let delta = icmp_packets[i]
+            for (prev, cur) in icmp_packets.iter().zip(icmp_packets.iter().skip(1)) {
+                let delta = cur
                     .timestamp_ns()
-                    .saturating_sub(icmp_packets[i - 1].timestamp_ns()) as f64;
+                    .saturating_sub(prev.timestamp_ns()) as f64;
                 intervals.push(delta);
             }
 
@@ -1170,7 +1230,7 @@ impl WindowStats {
             // Coefficient of variation: low CV = regular timing
             let cv = if mean > 0.0 { variance.sqrt() / mean } else { 1.0 };
             // Invert: low CV (regular) = high score
-            out[3] = (1.0 - cv.min(1.0) as f32).max(0.0);
+            *o3 = (1.0 - cv.min(1.0) as f32).max(0.0);
         }
     }
 
@@ -1185,6 +1245,9 @@ impl WindowStats {
     /// Note: Full RA parsing requires raw packet data. This method uses
     /// ICMPv6 type detection and source IP analysis as proxies.
     fn extract_ipv6_ra_features(&self, out: &mut [f32]) {
+        let [o0, o1, o2, o3] = out else {
+            return;
+        };
         // ICMPv6 Router Advertisement: type 134
         // Router Solicitation: type 133
         let ra_packets: Vec<_> = self
@@ -1224,7 +1287,7 @@ impl WindowStats {
         if duration_s > 0.001 {
             let raps = total as f64 / duration_s;
             // More than 5 RAs per second is suspicious
-            out[0] = (raps / 5.0).min(1.0) as f32;
+            *o0 = (raps / 5.0).min(1.0) as f32;
         }
 
         // 85: Unique router sources (IPv6 addresses sending RAs)
@@ -1239,21 +1302,21 @@ impl WindowStats {
             })
             .collect();
         // More than 3 routers advertising is suspicious
-        out[1] = (unique_routers.len() as f32 / 3.0).min(1.0);
+        *o1 = (unique_routers.len() as f32 / 3.0).min(1.0);
 
         // 86: RA frequency concentration (proxy for prefix changes)
         // If RAs come in bursts, it may indicate attack
         if actual_ras.len() >= 2 {
             let mut intervals: Vec<f64> = Vec::new();
-            for i in 1..actual_ras.len() {
-                let delta = actual_ras[i]
+            for (prev, cur) in actual_ras.iter().zip(actual_ras.iter().skip(1)) {
+                let delta = cur
                     .timestamp_ns()
-                    .saturating_sub(actual_ras[i - 1].timestamp_ns()) as f64;
+                    .saturating_sub(prev.timestamp_ns()) as f64;
                 intervals.push(delta);
             }
             // Count very short intervals (< 100ms = burst)
             let burst_count = intervals.iter().filter(|&&i| i < 100_000_000.0).count();
-            out[2] = (burst_count as f32 / intervals.len() as f32).min(1.0);
+            *o2 = (burst_count as f32 / intervals.len() as f32).min(1.0);
         }
 
         // 87: Link-local vs global source ratio
@@ -1266,7 +1329,7 @@ impl WindowStats {
                 !(octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80)
             })
             .count();
-        out[3] = (non_link_local as f32 / unique_routers.len().max(1) as f32).min(1.0);
+        *o3 = (non_link_local as f32 / unique_routers.len().max(1) as f32).min(1.0);
     }
 }
 
@@ -1308,7 +1371,9 @@ fn calculate_entropy<T: std::hash::Hash + Eq>(items: &[T]) -> f32 {
 fn calculate_byte_entropy(bytes: &[u8]) -> f32 {
     let mut counts = [0usize; 256];
     for &b in bytes {
-        counts[b as usize] += 1;
+        if let Some(count) = counts.get_mut(usize::from(b)) {
+            *count += 1;
+        }
     }
 
     let total = bytes.len() as f32;
@@ -1359,8 +1424,8 @@ fn calculate_sequential_ip_ratio(ips: &[IpAddr]) -> f32 {
     v4_ips.sort_unstable();
     v4_ips.dedup();
 
-    for i in 1..v4_ips.len() {
-        if v4_ips[i] == v4_ips[i - 1] + 1 {
+    for (&prev, &cur) in v4_ips.iter().zip(v4_ips.iter().skip(1)) {
+        if cur == prev + 1 {
             sequential_count += 1;
         }
     }
@@ -1378,8 +1443,8 @@ fn calculate_incrementing_ttl_ratio(ttls: &[u8]) -> f32 {
     }
 
     let mut incrementing = 0;
-    for i in 1..ttls.len() {
-        if ttls[i] == ttls[i - 1] + 1 || ttls[i] == ttls[i - 1].wrapping_add(1) {
+    for (&prev, &cur) in ttls.iter().zip(ttls.iter().skip(1)) {
+        if cur == prev.wrapping_add(1) {
             incrementing += 1;
         }
     }

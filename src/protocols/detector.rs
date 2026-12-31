@@ -3,6 +3,24 @@
 //! Automatically detects application protocol and routes to appropriate analyzer.
 //! Integrates attack detection engines for HTTP, DNS, TLS, and SSH.
 
+// Packet-path hardening (audit fix 18): code on this path must not panic —
+// a panic is at best a dropped packet (panic_guard) and at worst fail-open —
+// so panicking constructs and unchecked indexing are compile errors here.
+// Tests are exempt (cfg_attr); arithmetic overflow is covered by the release
+// profile's overflow-checks plus the catch boundaries, not by a lint.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
+
 use std::collections::HashMap;
 
 use crate::core::{PacketAnalysis, DetectionEvent, DetectionType, Severity, Flow, Packet};
@@ -237,11 +255,11 @@ impl ProtocolDetector {
         }
 
         // Get the main part (excluding TLD)
-        let main_part = if parts.len() > 2 {
-            parts[..parts.len() - 1].join(".")
-        } else {
-            parts[0].to_string()
+        // With exactly two labels this is just the first one.
+        let Some((_tld, labels)) = parts.split_last() else {
+            return false;
         };
+        let main_part = labels.join(".");
 
         // Skip short names
         if main_part.len() < 10 {
