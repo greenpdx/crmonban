@@ -1,0 +1,149 @@
+# Performance baseline, 31 December 2026
+
+The first measurement of the real inline path (plan Phase 2.0). Every later
+performance PR compares against these numbers and must also keep the lab
+regression battery green (scan→ban, EXFILTEST exactly-once, ET download clean,
+dashboard alive).
+
+Code under test: main at the PR #35 merge (panic policy, ban gate and lint
+wall all in). Two measurements: the pipeline replayed over a lab capture
+(inspection cost only, no kernel), and live forwarding through the lab VM
+(kernel + NFQUEUE round trip included).
+
+## 1. Test bed
+
+- Host (runs the replay benchmark): Intel Core Ultra 9 285K, 24 threads.
+  Bench profile = release profile, `overflow-checks = true`, same as shipped.
+- monban VM (runs the live daemon): Incus VM, 2 vCPU, 4 GiB, Debian 13,
+  lite build. `enp6s0` = 198.18.66.0/24 (attacker side), `enp7s0` =
+  198.18.77.0/24 (target side), `enp5s0` = WAN.
+- artex container (198.18.66.10) and target container (198.18.77.10, python3
+  http.server on :80) sit on either side; all artex→target traffic is routed
+  by the VM through the forward chain and DPI queue 100.
+- Rules: the ET Open set the daemon itself downloaded (`crmonban rules
+  update`, 54 files, 47 MB) plus the local rules.
+
+## 2. Capture replay (pipeline cost per packet, no kernel)
+
+Recorded on the VM while generating the mix the plan asks for — HTTP (300
+requests, varied URIs), an nmap SYN scan (`-sS -p 1-200`), the EXFILTEST DPI
+pattern over a real handshake, UDP/ICMP noise (all on `enp6s0` →
+`lab_lan_2026-12-31.pcap`, 2,846 packets) and a full `crmonban rules update`
+(on `enp5s0` → `lab_wan_2026-12-31.pcap`, 6 MB of ET download). Recording
+recipe and the capture files live outside the repo (binary blobs); the
+commands are at the bottom of this document.
+
+```sh
+cargo bench --bench pcap_benchmark -- --pcap-path lab_lan_2026-12-31.pcap \
+    --all --attacker-ips 198.18.66.10 --rules-dir <ET rules dir>
+```
+
+### LAN capture, every stage, ET rules
+
+| metric | value |
+|---|---|
+| throughput | **3,661 packets/s** (one worker) |
+| per-packet mean | **272 µs** |
+| p50 / p95 / p99 / max | 276 / 312 / 327 / 508 µs |
+
+Per stage (pipeline's own counters):
+
+| stage | mean ns/packet | share |
+|---|---|---|
+| 0 ip_filter | 10,378 | 3.8% |
+| 1 flow_tracker | 2,766 | 1.0% |
+| 2 layer234 | 1,019 | 0.4% |
+| **3 signatures** | **251,488** | **92.9%** |
+| 4 protocols | 1,405 | 0.5% |
+| 6 ml | 3,701 | 1.4% |
+
+The WAN capture (ET download traffic) reads the same: 3,847 packets/s, mean
+259 µs, signatures 93.3%. **The signature stage with the full ET set is the
+pipeline**; everything else is noise next to it. A flow-tracker-only run
+bounds the floor: 1.8 µs/packet, ~500k packets/s.
+
+Detection ground truth on the LAN capture (attacker = 198.18.66.10): TP 209,
+FP 0, precision 1.0; the attacker's first signature match lands at measured
+packet 9. Recall is 0.13 because ground truth labels *every* attacker packet
+(including each of the ~400 scan probes) as attack — per-packet recall is not
+what the engine optimizes, time-to-first-detection is. The ET-download
+capture produces zero signature events, matching the lab battery's
+"ET download clean" check. (The lone PortScan event at end of input is the
+replay artifact the bench header warns about: file replay compresses time.)
+
+## 3. Live forwarding through the VM (kernel + DPI queue included)
+
+artex→target through the VM, engine ON (daemon running, normal lab state)
+vs OFF (daemon stopped **and** the `crmonban` nftables table deleted, so
+nothing queues; plain kernel forwarding). iperf3 3.18, defaults except as
+shown; ban list checked empty after each run.
+
+| test | engine ON | engine OFF | cost |
+|---|---|---|---|
+| ping RTT avg (200 pkts) | 0.936 ms | 0.780 ms | **+0.16 ms** (+20%) |
+| ping RTT max | 1.32 ms | 0.95 ms | |
+| TCP bulk (iperf3, 8 s) | 2.6–3.5 Gbit/s | **70 Gbit/s** | **~20–27×** |
+| UDP 64 B flood, received | 29.5 Mbit/s ≈ 58 kpps (92% loss) | 382 Mbit/s ≈ 748 kpps (0.3% loss) | **~13×** |
+| UDP 1400 B flood, received | 1.09 Gbit/s | 8.32 Gbit/s | **~7.6×** |
+
+Notes:
+
+- The inline cost is the DPI path (NFQUEUE 100): every packet of a
+  connection goes to userspace regex inspection until the conn's
+  `packets_per_conn` budget is spent, and the queue is single. The engine's
+  own pipeline taps AF_PACKET passively and adds no per-packet latency — but
+  see the ceiling below.
+- No detector fired on the iperf floods (ban list empty after every run):
+  the throughput cost is pure inspection overhead, not enforcement.
+- Sender offered ~750 kpps in both 64 B runs; with the engine on, 92% of it
+  is dropped at the queue. An IPS that drops rather than passes under
+  overload fails closed — correct for security, but it is the number to
+  improve.
+
+### The detection ceiling
+
+Replay says one worker inspects ~3.7k packets/s with the ET set. The live
+VM forwards ~58 kpps of flood through the DPI queue. The passive engine
+pipeline therefore saturates at well under 10% of what the box forwards
+under flood: beyond ~4k packets/s the AF_PACKET tap falls behind and drops,
+and **detections (not traffic) are what gets lost under load**. Fanout
+(plan 2.3) and the signature-stage cost (plan 2.5) are the same problem
+seen from two sides.
+
+## 4. What later PRs compare against
+
+- **PR E (cheap wins)** — re-run section 2; the target is the non-signature
+  stages and allocation waste (2.1, 2.4). Expect single-digit-% total gains;
+  anything that moves the 272 µs mean must come from the signature stage.
+- **Signature prefilter / Hyperscan (2.5)** — section 2 LAN run is the
+  before: 272 µs mean, 92.9% signatures. An aho-corasick prefilter that
+  gates full rule evaluation should cut the mean by an order of magnitude on
+  clean traffic.
+- **NFQUEUE fanout (2.3)** — section 3 is the before: 58 kpps forwarded
+  under 64 B flood, 2.6–3.5 Gbit/s TCP bulk through the DPI queue on 2 vCPU.
+- Acceptance for every perf PR: these tables re-measured, plus the full lab
+  battery and the PR #34 spoof test green.
+
+## 5. Reproduction
+
+```sh
+# Record (on the gateway VM; generates the same mix):
+tcpdump -i <lan-if> -s 0 -c 120000 -w lab_lan.pcap &
+tcpdump -i <wan-if> -s 0 -c 120000 -w lab_wan.pcap &
+#   300 HTTP GETs, nmap -sS -p 1-200, the EXFILTEST pattern over a real
+#   handshake, 50 UDP + 20 ICMP probes, `crmonban rules update`.
+#   Flush bans between attack steps so enforcement doesn't mute the capture.
+
+# Replay (host):
+cargo bench --bench pcap_benchmark -- --pcap-path lab_lan.pcap --all \
+    --attacker-ips <attacker-ip> --rules-dir <rules dir>
+
+# Live (lab):
+iperf3 -s -D                      # on target
+ping -c 200 -i 0.01 <target>      # on attacker
+iperf3 -c <target> -t 8           # TCP bulk
+iperf3 -c <target> -u -l 64 -b 0 -t 6     # small-packet flood
+iperf3 -c <target> -u -l 1400 -b 0 -t 6   # big-packet flood
+# Engine OFF = systemctl stop crmonban && nft delete table inet crmonban
+# (back up `nft list ruleset` first; restore and restart afterwards).
+```
