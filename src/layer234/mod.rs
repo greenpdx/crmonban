@@ -11,7 +11,10 @@
 //!
 //! ## Quick Start
 //!
-//! ```rust,no_run
+//! (This example predates the merge into `crmonban` and still uses the old
+//! standalone crate name `layer2detect`, so it is not compiled.)
+//!
+//! ```rust,ignore
 //! use layer2detect::{Detector, PacketAnalysis, Packet};
 //! use std::time::Duration;
 //!

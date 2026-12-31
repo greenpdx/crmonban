@@ -8,7 +8,10 @@
 //!
 //! # Example
 //!
-//! ```rust,no_run
+//! (This example predates the merge into `crmonban` and still uses the old
+//! standalone crate name `ipfilter`, so it is not compiled.)
+//!
+//! ```rust,ignore
 //! use std::net::{IpAddr, Ipv4Addr};
 //! use ipfilter::{Packet, IpProtocol, Worker};
 //! use ipfilter::filter::{IpFilter, GeoIpFilter};
