@@ -1,0 +1,301 @@
+[general]
+db_path = "/var/lib/crmonban/crmonban.db"
+pid_file = "/var/run/crmonban.pid"
+log_level = "info"
+auto_intel = true
+default_ban_duration = 3600
+enforce = true
+
+[deployment]
+mode = "gateway"
+protect_self = true
+forward_block = true
+external_interfaces = ["enp5s0"]
+internal_interfaces = ["enp6s0"]
+stateful = true
+inspect_outbound = true
+conn_rate_limit = 0
+nat_mode = "masquerade"
+output_action = "log"
+outbound_allowlist = []
+auto_detect_mode = false
+forward_detect_threshold = 100
+detect_window_secs = 60
+
+[log_forward]
+enabled = false
+syslog_protocol = "udp"
+syslog_facility = 1
+forward_events = true
+forward_bans = true
+forward_stats = false
+stats_interval = 60
+json_format = true
+
+[nftables]
+table_name = "crmonban"
+chain_name = "input"
+set_v4 = "blocked_v4"
+set_v6 = "blocked_v6"
+priority = -100
+
+[intel]
+geoip_enabled = true
+rdns_enabled = true
+whois_enabled = true
+timeout_secs = 10
+
+[dbus]
+enabled = true
+system_bus = true
+
+[display]
+enabled = true
+port = 3001
+bind = "0.0.0.0"
+auto_restart = true
+tcp_enabled = false
+tcp_bind = "127.0.0.1:3002"
+require_client_cert = true
+remote_hosts = []
+
+[siem]
+enabled = false
+format = "json"
+targets = []
+vendor = "crmonban"
+product = "IPS"
+version = "0.1.0"
+batch_size = 0
+flush_interval_secs = 0
+
+[zones]
+enabled = false
+zones = []
+default_zone = ""
+whitelist_threshold = 0
+
+[whitelist]
+enabled = false
+sources = []
+cache_ttl_secs = 0
+
+[ebpf]
+enabled = true
+sync_interval_secs = 30
+max_entries = 10000
+
+[ebpf.method.mapfile]
+path = "/sys/fs/bpf/crmonban_blacklist"
+path6 = "/sys/fs/bpf/crmonban_blacklist6"
+
+[port_scan]
+enabled = true
+threshold = 10
+window_secs = 60
+ban_time = 3600
+monitored_ports = []
+excluded_ports = [
+    22,
+    80,
+    443,
+]
+detect_syn_scan = true
+detect_null_scan = true
+detect_xmas_scan = true
+detect_fin_scan = true
+detect_udp_scan = true
+log_path = "/var/log/kern.log"
+
+[dpi]
+enabled = true
+queue_num = 110
+queue_count = 2
+packets_per_conn = 8
+queue_until_decided = true
+queue_l4protos = [
+    "tcp",
+    "udp",
+    "icmp",
+    "icmpv6",
+]
+max_payload_bytes = 4096
+inspected_ports = []
+excluded_ports = []
+ban_time = 7200
+detect_sqli = true
+detect_xss = true
+detect_cmdi = true
+detect_path_traversal = true
+detect_shellcode = true
+detect_protocol_anomaly = true
+custom_patterns = [{ name = "exfil-test", pattern = "EXFILTEST-[0-9]+", severity = "critical", description = "Lab exfiltration marker" }]
+action = "ban"
+
+[tls_proxy]
+enabled = false
+listen_addr = "127.0.0.1"
+listen_port = 8443
+cert_cache_dir = "/var/lib/crmonban/certs"
+intercept_ports = [
+    443,
+    8443,
+    993,
+    995,
+    465,
+    587,
+]
+bypass_domains = []
+verify_upstream = true
+log_decrypted = false
+max_connections = 1000
+timeout_secs = 30
+inspect_decrypted = true
+ca_validity_days = 3650
+cert_validity_days = 365
+ca_common_name = "crmonban Inspection CA"
+ca_organization = "crmonban Security"
+
+[port_rules]
+enabled = false
+default_input_policy = "drop"
+default_output_policy = "accept"
+default_forward_policy = "drop"
+allow_established = true
+allow_loopback = true
+allow_icmp = true
+
+[[port_rules.rules]]
+priority = 100
+action = "allow"
+direction = "in"
+protocol = "tcp"
+port = "22"
+comment = "Allow SSH"
+enabled = true
+
+[ebpf_malware]
+enabled = true
+monitor_bpf_syscalls = true
+alert_on_attach = true
+whitelist_processes = ["systemd","dockerd","containerd","cilium","bpftrace","tcpdump","wireshark","crmonban","crmonban-bpf"]
+known_malicious_ports = [
+    54778,
+    58870,
+    59666,
+    54879,
+    57987,
+    64322,
+    45677,
+    63227,
+]
+ban_time = 86400
+
+[dns_monitor]
+enabled = true
+detect_covert_channels = true
+max_query_length = 63
+entropy_threshold = 4.0
+max_queries_per_minute = 100
+detect_txt_abuse = true
+max_txt_response_size = 512
+ban_time = 3600
+queue_num = 101
+
+[port_hopping]
+enabled = true
+threshold = 5
+window_secs = 30
+min_port = 1024
+ban_time = 7200
+protocols = [
+    "tcp",
+    "udp",
+]
+
+[packet_engine]
+enabled = true
+capture_method = "af_packet"
+interface = "enp6s0"
+nfqueue_num = 100
+queue_until_decided = true
+bypass_good_flows = false
+promiscuous = true
+snaplen = 65535
+timeout_ms = 100
+workers = 0
+signatures_enabled = true
+rules_dir = "/var/lib/crmonban/data/rules"
+flow_tracking = true
+ml_detection = false
+threat_intel = false
+ban_duration = 3600
+auto_ban = false
+l2_detection = true
+perf_interval_secs = 60
+
+[cloudflare]
+enabled = false
+api_token_file = ""
+api_token = ""
+account_id = ""
+mode = "list"
+zones = []
+list_id = ""
+list_name = "crmonban_blocklist"
+reconcile_interval_secs = 60
+
+[services.ssh]
+enabled = true
+log_path = "/var/log/auth.log"
+max_failures = 5
+find_time = 600
+ban_time = 3600
+
+[[services.ssh.patterns]]
+name = "failed_password"
+regex = 'Failed password for .* from (?P<ip>\d+\.\d+\.\d+\.\d+)'
+event_type = "failed_auth"
+
+[[services.ssh.patterns]]
+name = "invalid_user"
+regex = 'Invalid user .* from (?P<ip>\d+\.\d+\.\d+\.\d+)'
+event_type = "invalid_user"
+
+[[services.ssh.patterns]]
+name = "connection_closed"
+regex = 'Connection closed by (?P<ip>\d+\.\d+\.\d+\.\d+) port \d+ \[preauth\]'
+event_type = "failed_auth"
+
+[[services.ssh.patterns]]
+name = "dropbear_bad_password"
+regex = 'Bad (?:PAM )?password attempt .* from (?P<ip>\d+\.\d+\.\d+\.\d+)'
+event_type = "failed_auth"
+
+[[services.ssh.patterns]]
+name = "dropbear_nonexistent_user"
+regex = 'Login attempt for nonexistent user from (?P<ip>\d+\.\d+\.\d+\.\d+)'
+event_type = "invalid_user"
+
+[[services.ssh.patterns]]
+name = "dropbear_exit_before_auth"
+regex = '[Ee]xit before auth from <(?P<ip>\d+\.\d+\.\d+\.\d+)'
+event_type = "failed_auth"
+
+[services.nginx]
+enabled = false
+log_path = "/var/log/nginx/error.log"
+max_failures = 10
+find_time = 60
+ban_time = 600
+
+[[services.nginx.patterns]]
+name = "limit_req"
+regex = 'limiting requests, excess: .* by zone .*, client: (?P<ip>\d+\.\d+\.\d+\.\d+)'
+event_type = "rate_limit"
+
+[repeat_offender]
+enabled = true
+multiplier = 8
+max_ban_secs = 2592000
+history_days = 30
