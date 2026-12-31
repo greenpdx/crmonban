@@ -86,6 +86,18 @@ pub struct PipelineConfig {
     /// raise it (or set the log level above INFO) to quiet it down.
     #[serde(default = "default_perf_interval_secs")]
     pub perf_interval_secs: u64,
+
+    /// How often (milliseconds) to close layer 2-4 detection windows that have
+    /// aged out, so a source that sent a burst and went quiet is still judged
+    /// and its window memory released. 0 disables the sweep, which restores
+    /// the old behaviour: a window is examined only when a later packet from
+    /// the same source crosses its boundary.
+    #[serde(default = "default_layer234_sweep_interval_ms")]
+    pub layer234_sweep_interval_ms: u64,
+}
+
+fn default_layer234_sweep_interval_ms() -> u64 {
+    1000
 }
 
 fn default_bypass_after_packets() -> u32 {
@@ -128,6 +140,7 @@ impl Default for PipelineConfig {
             bypass_good_flows: false,
             bypass_after_packets: default_bypass_after_packets(),
             perf_interval_secs: default_perf_interval_secs(),
+            layer234_sweep_interval_ms: default_layer234_sweep_interval_ms(),
         }
     }
 }
@@ -146,6 +159,38 @@ impl PipelineConfig {
             PipelineStage::Correlation => self.enable_correlation,
         }
     }
+}
+
+/// Align emitted event actions with the ENFORCED policy verdict, so the
+/// daemon's ban bridge bans the source exactly when the engine actually blocks
+/// it, not on a pre-policy stage suggestion that the alert analyzer (confidence
+/// plus per-severity policy) downgraded to Accept. One ban per blocking verdict:
+/// the first event carries it and the rest alert.
+fn align_event_actions(events: &mut [DetectionEvent], blocking: bool) {
+    if blocking {
+        for (i, ev) in events.iter_mut().enumerate() {
+            ev.action = if i == 0 {
+                DetectionAction::Ban
+            } else {
+                DetectionAction::Alert
+            };
+        }
+    } else {
+        for ev in events.iter_mut() {
+            if matches!(
+                ev.action,
+                DetectionAction::Drop | DetectionAction::Reject | DetectionAction::Ban
+            ) {
+                ev.action = DetectionAction::Alert;
+            }
+        }
+    }
+}
+
+/// Wall clock in nanoseconds since the Unix epoch, the clock packets are
+/// stamped with (`Packet::timestamp_ns`).
+fn wall_clock_ns() -> u64 {
+    chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
 }
 
 /// Processing pipeline
@@ -203,6 +248,28 @@ impl Pipeline {
         self
     }
 
+    /// Record events and send them to the event channel. Returns false when
+    /// the channel is closed and the pipeline should stop.
+    async fn forward_events(&self, events: Vec<DetectionEvent>) -> bool {
+        for event in events {
+            // Record to database if writer is available
+            if let Some(ref writer) = self.db_writer {
+                writer.record_event(event.clone());
+            }
+
+            debug!(
+                "pipeline: forwarding {:?} from {} (action {:?})",
+                event.event_type, event.src_ip, event.action
+            );
+            if self.event_tx.send(event).await.is_err() {
+                // Channel closed
+                warn!("pipeline: event channel closed, stopping pipeline");
+                return false;
+            }
+        }
+        true
+    }
+
     /// Run the pipeline
     pub async fn run(
         mut self,
@@ -229,6 +296,12 @@ impl Pipeline {
         let mut perf_lat_sum = 0u64;
         let mut perf_lat_max = 0u64;
         let mut perf_events = 0u64;
+
+        // Layer 2-4 window sweep (see below). None = disabled.
+        let sweep_interval = (self.config.enable_layer234
+            && self.config.layer234_sweep_interval_ms > 0)
+            .then(|| Duration::from_millis(self.config.layer234_sweep_interval_ms));
+        let mut last_sweep = Instant::now();
 
         loop {
             // Try to receive a packet with timeout
@@ -317,26 +390,7 @@ impl Pipeline {
                         // One ban per newly-bad flow; the flow cache suppresses
                         // repeats for cacheable protocols.
                         let mut events = analysis.events;
-                        if blocking {
-                            for (i, ev) in events.iter_mut().enumerate() {
-                                ev.action = if i == 0 {
-                                    DetectionAction::Ban
-                                } else {
-                                    DetectionAction::Alert
-                                };
-                            }
-                        } else {
-                            for ev in events.iter_mut() {
-                                if matches!(
-                                    ev.action,
-                                    DetectionAction::Drop
-                                        | DetectionAction::Reject
-                                        | DetectionAction::Ban
-                                ) {
-                                    ev.action = DetectionAction::Alert;
-                                }
-                            }
-                        }
+                        align_event_actions(&mut events, blocking);
 
                         // Record latency
                         let latency_us = packet_start.elapsed().as_micros() as u64;
@@ -346,23 +400,9 @@ impl Pipeline {
                         }
 
                         // Send events and record to database
-                        for event in events {
-                            events_this_interval += 1;
-
-                            // Record to database if writer is available
-                            if let Some(ref writer) = self.db_writer {
-                                writer.record_event(event.clone());
-                            }
-
-                            debug!(
-                                "pipeline: forwarding {:?} from {} (action {:?})",
-                                event.event_type, event.src_ip, event.action
-                            );
-                            if self.event_tx.send(event).await.is_err() {
-                                // Channel closed
-                                warn!("pipeline: event channel closed, stopping pipeline");
-                                return Ok(());
-                            }
+                        events_this_interval += events.len() as u64;
+                        if !self.forward_events(events).await {
+                            return Ok(());
                         }
                     }
                 }
@@ -370,9 +410,44 @@ impl Pipeline {
                     // No packet, continue
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    // Channel closed
+                    // Channel closed. Judge whatever is still sitting in open
+                    // windows before stopping, so the tail of the capture is
+                    // not lost.
                     debug!("Packet channel closed, stopping pipeline");
+                    if self.config.enable_layer234 {
+                        let mut events = worker_pool.flush_layer234().await;
+                        // Nothing is enforced at shutdown: report only.
+                        align_event_actions(&mut events, false);
+                        for event in events {
+                            if let Some(ref writer) = self.db_writer {
+                                writer.record_event(event.clone());
+                            }
+                            // try_send: never wait on a full or abandoned
+                            // channel while shutting down.
+                            let _ = self.event_tx.try_send(event);
+                        }
+                    }
                     break;
+                }
+            }
+
+            // Close layer 2-4 windows that have aged out. Without this a
+            // source's window is examined only when a later packet from the
+            // same source crosses its boundary, so a scan that stops is never
+            // reported and its packets stay in memory. The loop wakes at least
+            // every 100 ms, so this also runs when no traffic arrives.
+            if let Some(interval) = sweep_interval {
+                if last_sweep.elapsed() >= interval {
+                    last_sweep = Instant::now();
+                    for (mut events, blocking) in worker_pool.sweep_layer234(wall_clock_ns()).await {
+                        // Same rule as for packets: the first event carries the
+                        // ban when the analyzer decided to block this source.
+                        align_event_actions(&mut events, blocking);
+                        events_this_interval += events.len() as u64;
+                        if !self.forward_events(events).await {
+                            return Ok(());
+                        }
+                    }
                 }
             }
 
@@ -613,6 +688,136 @@ impl PipelineMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::DetectionType;
+
+    /// Start a pipeline on its own thread, as the engine does, with only the
+    /// layer 2-4 stage enabled.
+    fn spawn_layer234_pipeline(
+        sweep_interval_ms: u64,
+    ) -> (
+        crossbeam_channel::Sender<Packet>,
+        mpsc::Receiver<DetectionEvent>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (packet_tx, packet_rx) = crossbeam_channel::bounded(2000);
+        let (event_tx, event_rx) = mpsc::channel(2000);
+
+        let mut config = PipelineConfig::default();
+        config.enable_ipfilter = false;
+        config.enable_flows = false;
+        config.enable_layer234 = true;
+        config.layer234_sweep_interval_ms = sweep_interval_ms;
+
+        let pipeline = Pipeline::new(config, packet_rx, event_tx);
+        let stats = Arc::new(RwLock::new(EngineStats::default()));
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let worker_config = WorkerConfig { rules_dir: None, ..Default::default() };
+            rt.block_on(pipeline.run(worker_config, stats)).unwrap();
+        });
+        (packet_tx, event_rx, handle)
+    }
+
+    /// A burst of SYNs to 300 ports from one source, stamped 11 seconds ago, so
+    /// the source's 10 second window has already aged out and the source sends
+    /// nothing more.
+    fn send_stopped_scan(packet_tx: &crossbeam_channel::Sender<Packet>) {
+        let stamp = chrono::Utc::now() - chrono::Duration::seconds(11);
+        for port in 1..=300u16 {
+            let mut packet = Packet::new(
+                port as u64,
+                "203.0.113.9".parse().unwrap(),
+                "192.168.1.10".parse().unwrap(),
+                IpProtocol::Tcp,
+                "lo",
+            );
+            if let Some(tcp) = packet.tcp_mut() {
+                tcp.src_port = 40000;
+                tcp.dst_port = port;
+                tcp.flags.syn = true;
+            }
+            packet.raw_len = 60;
+            packet.timestamp = stamp;
+            packet_tx.send(packet).unwrap();
+        }
+    }
+
+    /// Wait up to `wait` for a port scan event.
+    fn wait_for_port_scan(
+        event_rx: &mut mpsc::Receiver<DetectionEvent>,
+        wait: Duration,
+    ) -> Option<DetectionEvent> {
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            match event_rx.try_recv() {
+                Ok(event) if matches!(event.event_type, DetectionType::PortScan) => {
+                    return Some(event)
+                }
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        None
+    }
+
+    /// The run loop itself must report a scan that stopped, with no further
+    /// packet from the scanner and no other traffic to wake it.
+    #[test]
+    fn run_loop_reports_a_scan_that_stopped() {
+        let (packet_tx, mut event_rx, handle) = spawn_layer234_pipeline(50);
+        send_stopped_scan(&packet_tx);
+
+        let event = wait_for_port_scan(&mut event_rx, Duration::from_secs(5))
+            .expect("the run loop never reported the stopped scan");
+        assert_eq!(event.src_ip, "203.0.113.9".parse::<std::net::IpAddr>().unwrap());
+
+        drop(packet_tx);
+        handle.join().unwrap();
+    }
+
+    /// With the sweep disabled the old behaviour remains: the scan sits in its
+    /// open window, unreported, for as long as the pipeline runs. It is judged
+    /// only by the flush at shutdown, and that flush reports without banning.
+    #[test]
+    fn sweep_disabled_leaves_a_stopped_scan_unreported_until_shutdown() {
+        let (packet_tx, mut event_rx, handle) = spawn_layer234_pipeline(0);
+        send_stopped_scan(&packet_tx);
+
+        assert!(
+            wait_for_port_scan(&mut event_rx, Duration::from_millis(600)).is_none(),
+            "reported with the sweep disabled"
+        );
+
+        drop(packet_tx);
+        handle.join().unwrap();
+
+        let event = wait_for_port_scan(&mut event_rx, Duration::from_secs(1))
+            .expect("the shutdown flush did not report the scan");
+        assert_eq!(event.action, DetectionAction::Alert, "nothing is enforced at shutdown");
+    }
+
+    #[test]
+    fn align_event_actions_gives_one_ban_when_blocking() {
+        let ip = "203.0.113.9".parse().unwrap();
+        let make = |action| {
+            DetectionEvent::new(DetectionType::PortScan, crate::core::Severity::High, ip, ip, "x".into())
+                .with_action(action)
+        };
+
+        let mut events = vec![make(DetectionAction::Alert), make(DetectionAction::Ban), make(DetectionAction::Drop)];
+        align_event_actions(&mut events, true);
+        let actions: Vec<_> = events.iter().map(|e| e.action).collect();
+        assert_eq!(actions, vec![DetectionAction::Ban, DetectionAction::Alert, DetectionAction::Alert]);
+
+        let mut events = vec![make(DetectionAction::Ban), make(DetectionAction::Drop), make(DetectionAction::Log)];
+        align_event_actions(&mut events, false);
+        let actions: Vec<_> = events.iter().map(|e| e.action).collect();
+        assert_eq!(actions, vec![DetectionAction::Alert, DetectionAction::Alert, DetectionAction::Log]);
+    }
+
 
     #[test]
     fn test_pipeline_config_default() {

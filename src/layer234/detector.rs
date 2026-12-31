@@ -188,6 +188,11 @@ impl Detector {
         Ok(())
     }
 
+    /// Number of sources with an open aggregation window.
+    pub fn open_windows(&self) -> usize {
+        self.aggregator.open_windows()
+    }
+
     /// Finalize ALL open windows and RETURN their detections (instead of emitting
     /// to the output handler). Inline `process()` only sees a window once a later
     /// packet crosses its boundary, so a burst that stops — or shutdown — would
