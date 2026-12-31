@@ -24,7 +24,12 @@ struct ConnKey {
 /// Connection state for packet counting
 #[derive(Debug)]
 struct ConnState {
-    packets_seen: u8,
+    // u32, not the config's u8: this counts every packet of a connection for
+    // its whole life. As a u8 it wrapped at 256 — silently re-inspecting long
+    // flows every 256 packets (the old mid-download false-positive source),
+    // and once release gained overflow-checks, panicking instead: containment
+    // then dropped every later packet of the flow, killing long transfers.
+    packets_seen: u32,
     created_at: std::time::Instant,
 }
 
@@ -457,10 +462,10 @@ impl DpiEngine {
             created_at: std::time::Instant::now(),
         });
 
-        conn_state.packets_seen += 1;
+        conn_state.packets_seen = conn_state.packets_seen.saturating_add(1);
 
         // Only inspect first N packets
-        if conn_state.packets_seen > self.config.packets_per_conn {
+        if conn_state.packets_seen > u32::from(self.config.packets_per_conn) {
             // Clean up old connections periodically
             if conn_state.created_at.elapsed().as_secs() > 300 {
                 self.conn_tracker.remove(&conn_key);
@@ -1040,6 +1045,38 @@ mod tests {
             "high-byte RC4 cipher ID should be detected: {:?}",
             matches.iter().map(|m| &m.rule_name).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn test_long_flow_survives_256_packets() {
+        // Regression: packets_seen was a u8. Packet 256 of a connection
+        // wrapped it — a silent re-inspection cycle before release had
+        // overflow-checks, a per-packet panic (and with containment, a dead
+        // flow) after. Debug builds carry overflow checks, so this test
+        // panicked before the fix.
+        let config = DpiConfig {
+            enabled: true,
+            packets_per_conn: 10,
+            inspected_ports: vec![],
+            excluded_ports: vec![],
+            ..Default::default()
+        };
+        let mut engine = DpiEngine::new(config).unwrap();
+
+        let payload = b"0123456789abcdef";
+        let builder = etherparse::PacketBuilder::ipv4([198, 18, 66, 10], [198, 18, 77, 10], 64)
+            .tcp(43211, 80, 1, 64240);
+        let mut pkt = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut pkt, payload).unwrap();
+
+        for i in 0..300u32 {
+            let (verdict, threat) = engine.process_packet(&pkt);
+            assert!(
+                matches!(verdict, Verdict::Accept),
+                "clean packet {i} of a long flow must be accepted"
+            );
+            assert!(threat.is_none());
+        }
     }
 
     #[test]
