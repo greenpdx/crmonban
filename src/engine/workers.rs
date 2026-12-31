@@ -1564,6 +1564,18 @@ impl WorkerPool {
         self.workers[0].profile_snapshot()
     }
 
+    /// Close the open layer 2-4 detection windows on every worker and return
+    /// what they report. See [`WorkerThread::flush_layer234`]: a window is
+    /// otherwise examined only when a later packet crosses its boundary, so the
+    /// tail of a burst, or of a replayed capture, would go unreported.
+    pub async fn flush_layer234(&mut self) -> Vec<DetectionEvent> {
+        let mut events = Vec::new();
+        for worker in &mut self.workers {
+            events.extend(worker.flush_layer234().await);
+        }
+        events
+    }
+
     /// Get mutable reference to first worker (for testing)
     #[cfg(test)]
     pub fn worker_mut(&mut self) -> &mut WorkerThread {

@@ -186,6 +186,17 @@ path = "src/bin/layer234_pcap.rs"
 name = "layer234_nfqueue"
 path = "src/bin/layer234_nfqueue.rs"
 
+# Both benchmarks have their own `fn main` and command line. Without
+# `harness = false` cargo wraps them in the libtest harness, which never calls
+# that main and rejects their options, so `cargo bench` ran nothing.
+[[bench]]
+name = "pcap_benchmark"
+harness = false
+
+[[bench]]
+name = "matrix_benchmark"
+harness = false
+
 [lib]
 name = "crmonban"
 path = "src/lib.rs"
