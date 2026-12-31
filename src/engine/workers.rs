@@ -276,6 +276,26 @@ fn record_ssl_connection(
     }
 }
 
+/// Whether a flow counts as established for `flow:established` rules.
+///
+/// - TCP: the handshake completed (state `Established`).
+/// - UDP: packets have been seen in both directions. UDP has no handshake, so a
+///   reply is the only evidence the peer is real. A one-way datagram does not
+///   count, which keeps a single spoofed packet from matching an `established`
+///   rule.
+///
+/// This used to be TCP `Established` only, so no UDP rule with
+/// `flow:established` could ever match. (`Flow::is_established` is not used
+/// here: it is true for a UDP flow from its first packet.)
+fn signature_flow_established(flow: &crate::core::Flow) -> bool {
+    use crate::core::FlowState as State;
+    match flow.state {
+        State::Established => true,
+        State::UdpActive => flow.fwd_packets > 0 && flow.bwd_packets > 0,
+        _ => false,
+    }
+}
+
 /// Longest prefix of `s` that is at most `max_bytes` long and ends on a char
 /// boundary, with control characters escaped.
 ///
@@ -990,7 +1010,7 @@ impl WorkerThread {
                     // Build flow state from analysis
                     let flow_state = if let Some(ref flow) = analysis.flow {
                         FlowState {
-                            established: flow.state == crate::core::FlowState::Established,
+                            established: signature_flow_established(flow),
                             // Direction of THIS packet, as set by the flow
                             // tracker. This used to be `fwd_packets >
                             // bwd_packets`, a packet-count guess that reversed
@@ -2150,6 +2170,73 @@ mod tests {
         let swept = pool.sweep_layer234(last_ts + 11_000_000_000).await;
         assert!(swept.is_empty(), "benign source reported: {:?}", swept);
         assert_eq!(pool.layer234_open_windows(), 0, "its window is still released");
+    }
+
+    fn make_udp_payload_packet(src: &str, dst: &str, src_port: u16, dst_port: u16, payload: &[u8]) -> Packet {
+        let mut packet = Packet::new(0, src.parse().unwrap(), dst.parse().unwrap(), IpProtocol::Udp, "lo");
+        if let Some(udp) = packet.udp_mut() {
+            udp.src_port = src_port;
+            udp.dst_port = dst_port;
+            udp.payload = payload.to_vec();
+        }
+        packet.raw_len = 28 + payload.len() as u32;
+        packet
+    }
+
+    /// Regression: `flow:established` could never match on UDP. The signature
+    /// stage called a flow established only in TCP state `Established`.
+    ///
+    /// For UDP it now means traffic has been seen in both directions. A single
+    /// one-way datagram does not count: that is the property that keeps a
+    /// spoofed packet from matching an `established` rule.
+    #[tokio::test]
+    async fn udp_flow_established_rule_matches_once_both_directions_are_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("test.rules"),
+            "alert udp any any -> any any (msg:\"TEST udp established\"; \
+             flow:established; content:\"UDPTOKEN\"; sid:9900003; rev:1;)\n\
+             alert udp any any -> any any (msg:\"TEST udp any state\"; \
+             content:\"UDPTOKEN\"; sid:9900004; rev:1;)\n",
+        )
+        .unwrap();
+
+        let mut pool = WorkerPool::new(WorkerConfig {
+            rules_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        });
+        let mut config = PipelineConfig::default();
+        config.enable_ipfilter = false;
+        config.enable_layer234 = false;
+        config.enable_flows = true;
+        config.enable_signatures = true;
+
+        let (client, server) = ("10.0.0.5", "192.168.1.10");
+        let fired = |events: &[DetectionEvent], msg: &str| events.iter().any(|e| e.message.contains(msg));
+
+        // First datagram, one way only: not established. The rule without the
+        // flow option shows the content itself does match.
+        let pkt = make_udp_payload_packet(client, server, 40000, 5000, b"xx UDPTOKEN xx");
+        let events = pool.process(pkt, &config).await;
+        assert!(fired(&events, "TEST udp any state"), "{:?}", events);
+        assert!(
+            !fired(&events, "TEST udp established"),
+            "a one-way datagram matched an established rule: {:?}",
+            events
+        );
+
+        // The server answers.
+        let pkt = make_udp_payload_packet(server, client, 5000, 40000, b"reply");
+        pool.process(pkt, &config).await;
+
+        // Both directions seen: the established rule fires now.
+        let pkt = make_udp_payload_packet(client, server, 40000, 5000, b"xx UDPTOKEN xx");
+        let events = pool.process(pkt, &config).await;
+        assert!(
+            fired(&events, "TEST udp established"),
+            "established rule missed on a two-way UDP flow: {:?}",
+            events
+        );
     }
 
     /// Test 1: Flow Tracker stage
