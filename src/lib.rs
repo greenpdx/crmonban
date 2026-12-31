@@ -202,6 +202,14 @@ pub struct Crmonban {
     db: Database,
     firewall: Firewall,
     intel: IntelGatherer,
+    /// Fast-path mirror of the ban table: when the daemon wires it up
+    /// ([ebpf].enabled), every ban/unban/flush is also sent to the eBPF writer
+    /// task, which updates the XDP blacklist maps so banned sources are dropped
+    /// at line rate — and stay dropped even if this daemon later dies (plan
+    /// Phase 3: the XDP backstop turns "panic = fail open" into "panic = no
+    /// NEW bans"). None outside the daemon (CLI). nftables stays the source of
+    /// truth; sends are best-effort and the periodic reconcile repairs misses.
+    ebpf_tx: Option<tokio::sync::mpsc::UnboundedSender<ebpf::EbpfOp>>,
 }
 
 impl Crmonban {
@@ -255,7 +263,29 @@ impl Crmonban {
             db,
             firewall,
             intel,
+            ebpf_tx: None,
         })
+    }
+
+    /// Wire the eBPF writer task's sender into the ban path (daemon only).
+    /// From here on every ban/unban/flush is mirrored into the XDP maps.
+    pub fn set_ebpf_sender(&mut self, tx: tokio::sync::mpsc::UnboundedSender<ebpf::EbpfOp>) {
+        self.ebpf_tx = Some(tx);
+    }
+
+    /// Mirror one ban-table change into the XDP fast path. In the daemon the
+    /// writer task applies it asynchronously; in a CLI process (no task) it is
+    /// applied synchronously, because `crmonban unban`/`flush` must take effect
+    /// in the map immediately, not at the daemon's next reconcile. Best-effort
+    /// either way: nftables is the source of truth and the reconcile repairs.
+    fn ebpf_mirror(&self, op: ebpf::EbpfOp) {
+        if let Some(ref tx) = self.ebpf_tx {
+            let _ = tx.send(op);
+        } else if self.config.ebpf.enabled {
+            if let Err(e) = ebpf::apply_sync(&self.config.ebpf, op) {
+                warn!("eBPF map mirror ({:?}) failed: {}", op, e);
+            }
+        }
     }
 
     /// Create instance with custom database path
@@ -308,6 +338,7 @@ impl Crmonban {
             db,
             firewall,
             intel,
+            ebpf_tx: None,
         })
     }
 
@@ -465,6 +496,9 @@ impl Crmonban {
         // Add to firewall
         self.firewall.ban(&ip, duration_secs.map(|d| d as u64))?;
 
+        // Mirror into the XDP fast path (best-effort; reconcile repairs misses).
+        self.ebpf_mirror(ebpf::EbpfOp::Ban(ip));
+
         // Log activity
         self.db
             .log_activity(ActivityAction::Ban, Some(&ip), &reason)?;
@@ -537,6 +571,8 @@ impl Crmonban {
             if let Err(e) = self.firewall.unban(ip) {
                 warn!("Failed to remove {} from firewall: {}", ip, e);
             }
+
+            self.ebpf_mirror(ebpf::EbpfOp::Unban(*ip));
 
             self.db
                 .log_activity(ActivityAction::Unban, Some(ip), "Manual unban")?;
@@ -661,6 +697,9 @@ impl Crmonban {
 
         for ban in self.db.get_active_bans()? {
             self.db.remove_ban(&ban.ip)?;
+            // Per-address, not a bulk op: a CLI flush must empty the XDP map
+            // too, and the addresses being flushed are exactly these.
+            self.ebpf_mirror(ebpf::EbpfOp::Unban(ban.ip));
         }
         self.db.clear_ban_history()?;
 
@@ -767,8 +806,55 @@ impl Daemon {
         let malware_db = Arc::new(crmonban.db.clone());
         let display_config = crmonban.config.display.clone();
         let packet_engine_config = crmonban.config.packet_engine.clone();
+        let ebpf_config = crmonban.config.ebpf.clone();
         let db_path = crmonban.config.db_path().to_string_lossy().to_string();
         drop(crmonban);
+
+        // eBPF fast-path wiring (plan Phase 3.2): when [ebpf] is enabled,
+        // every ban/unban/flush is mirrored into the pinned XDP blacklist maps
+        // through an async writer task, and a reconcile task repopulates the
+        // maps from the ban table at startup and every sync_interval_secs —
+        // so the maps survive a loader restart (the loader re-pins them empty)
+        // and a missed write heals. nftables remains the source of truth.
+        if ebpf_config.enabled {
+            let manager = Arc::new(ebpf::EbpfManager::new(ebpf_config.clone()));
+            if manager.is_enabled() {
+                let tx = ebpf::EbpfManager::spawn_writer(manager.clone());
+                self.crmonban.write().await.set_ebpf_sender(tx);
+                let crmonban_for_sync = self.crmonban.clone();
+                // Floor the cadence so a tiny configured interval cannot spin
+                // bpftool; sync_with_bans has its own interval check as well.
+                let every = ebpf_config.sync_interval_secs.clamp(5, 3600);
+                tokio::spawn(async move {
+                    loop {
+                        // Collect the active bans and DROP the guard before the
+                        // awaits in sync (bpftool subprocesses), so the daemon's
+                        // writers are never blocked on map writes.
+                        let bans = {
+                            let guard = crmonban_for_sync.read().await;
+                            guard.list_bans()
+                        };
+                        match bans {
+                            Ok(bans) => {
+                                let ips: Vec<std::net::IpAddr> =
+                                    bans.iter().map(|b| b.ip).collect();
+                                if let Err(e) = manager.sync_with_bans(&ips).await {
+                                    warn!("eBPF blacklist reconcile failed: {}", e);
+                                }
+                            }
+                            Err(e) => warn!("eBPF reconcile: listing bans failed: {}", e),
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+                    }
+                });
+                info!(
+                    "eBPF ban fast-path enabled (reconcile every {}s)",
+                    every
+                );
+            } else {
+                warn!("[ebpf] enabled but method is disabled; no fast path");
+            }
+        }
 
         // Start IPC server for display communication
         if display_config.enabled {

@@ -278,7 +278,45 @@ fn kernel_dev(st_dev: u64) -> u32 {
     (major << 20) | minor
 }
 
-/// Find a cgroup v2 directory and return its id (the directory's inode number).
+/// The full 64-bit cgroup id of a cgroup v2 directory — what
+/// `bpf_get_current_cgroup_id()` returns in the kernel: the kernfs node id,
+/// read from the directory's file handle. The inode number is only its lower
+/// 32 bits; once a kernfs idr slot has been reused (cgroups are created and
+/// removed all the time) the upper-half GENERATION is nonzero, and a map entry
+/// keyed by the bare inode never matches again. Found in the lab: the conn
+/// policy keyed by `stat -c %i` silently stopped matching mid-test.
+fn cgroup_full_id(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C)]
+    struct FileHandle8 {
+        handle_bytes: u32,
+        handle_type: i32,
+        f_handle: [u8; 8],
+    }
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut fh = FileHandle8 { handle_bytes: 8, handle_type: 0, f_handle: [0; 8] };
+    let mut mount_id: libc::c_int = 0;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_name_to_handle_at,
+            libc::AT_FDCWD,
+            cpath.as_ptr(),
+            &mut fh as *mut FileHandle8 as *mut libc::c_void,
+            &mut mount_id as *mut libc::c_int,
+            0,
+        )
+    };
+    if rc != 0 {
+        bail!(
+            "name_to_handle_at({}): {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(u64::from_le_bytes(fh.f_handle))
+}
+
+/// Find a cgroup v2 directory and return its full 64-bit id.
 fn cgroup_id(name: &str) -> Result<(u64, PathBuf)> {
     let root = Path::new("/sys/fs/cgroup");
     let candidates: Vec<PathBuf> = if name.starts_with('/') {
@@ -294,7 +332,8 @@ fn cgroup_id(name: &str) -> Result<(u64, PathBuf)> {
             if c.canonicalize()? == root.canonicalize()? {
                 bail!("refusing to trust the root cgroup, that would trust every process");
             }
-            return Ok((meta.ino(), c));
+            let _ = meta; // existence checked above; the id comes from the handle
+            return Ok((cgroup_full_id(&c)?, c));
         }
     }
     bail!("cgroup {name} not found under {}", root.display())

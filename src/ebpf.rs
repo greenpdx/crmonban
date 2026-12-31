@@ -82,13 +82,64 @@ fn map_key_hex(ip: IpAddr) -> Vec<String> {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// A ban-path operation forwarded to the async eBPF writer task.
+///
+/// `Crmonban::ban`/`unban`/`flush_all` are synchronous and called from every
+/// ban producer; the map writes go through bpftool (a subprocess) and must not
+/// block them. The ban path therefore just sends one of these over an
+/// unbounded channel and the writer task (`EbpfManager::spawn_writer`) applies
+/// it. nftables remains the source of truth — a lost map write is repaired by
+/// the periodic reconcile (`sync_with_bans`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EbpfOp {
+    /// Add this address to the XDP blacklist map.
+    Ban(IpAddr),
+    /// Remove this address from the XDP blacklist map.
+    Unban(IpAddr),
+}
+
+/// Apply one map operation synchronously (blocking bpftool), for short-lived
+/// CLI contexts that have no writer task: `crmonban unban`/`flush` must take
+/// the address out of the XDP map NOW, not whenever the daemon's next
+/// reconcile runs — found in the lab, where a CLI flush restored nftables
+/// instantly while XDP kept dropping the source for up to sync_interval_secs.
+/// The daemon never calls this (its ban path goes through the writer task).
+pub fn apply_sync(config: &EbpfConfig, op: EbpfOp) -> anyhow::Result<()> {
+    let EbpfMethod::MapFile { path, path6 } = &config.method else {
+        return Ok(()); // dbus/disabled: nothing to mirror synchronously
+    };
+    let (verb, ip, value): (&str, IpAddr, bool) = match op {
+        EbpfOp::Ban(ip) => ("update", ip, true),
+        EbpfOp::Unban(ip) => ("delete", ip, false),
+    };
+    let map = if ip.is_ipv4() { path } else { path6 };
+    let mut cmd = std::process::Command::new("bpftool");
+    cmd.args(["map", verb, "pinned", map.to_str().unwrap_or(""), "key", "hex"])
+        .args(map_key_hex(ip));
+    if value {
+        cmd.args(["value", "hex", "01"]);
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // A delete for a key that is not there is success for our purposes.
+        if !(verb == "delete"
+            && (stderr.contains("No such") || stderr.contains("not found")))
+        {
+            anyhow::bail!("bpftool failed: {}", stderr);
+        }
+    }
+    Ok(())
+}
+
 /// eBPF blacklist manager
 pub struct EbpfManager {
     config: EbpfConfig,
     /// Cached blacklist entries (for sync tracking)
     blacklist: Arc<RwLock<HashSet<IpAddr>>>,
-    /// Last sync time
-    last_sync: Arc<RwLock<std::time::Instant>>,
+    /// Last successful reconcile; None = never synced, so the first
+    /// `sync_with_bans` call (startup) always runs.
+    last_sync: Arc<RwLock<Option<std::time::Instant>>>,
 }
 
 impl EbpfManager {
@@ -97,8 +148,31 @@ impl EbpfManager {
         Self {
             config,
             blacklist: Arc::new(RwLock::new(HashSet::new())),
-            last_sync: Arc::new(RwLock::new(std::time::Instant::now())),
+            last_sync: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Spawn the async writer task that applies ban-path operations to the
+    /// maps, and return the sender the (synchronous) ban path pushes into.
+    /// Must be called on a tokio runtime. The task ends when every sender is
+    /// dropped.
+    pub fn spawn_writer(manager: Arc<EbpfManager>) -> tokio::sync::mpsc::UnboundedSender<EbpfOp> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<EbpfOp>();
+        tokio::spawn(async move {
+            while let Some(op) = rx.recv().await {
+                let res = match op {
+                    EbpfOp::Ban(ip) => manager.add_to_blacklist(ip).await,
+                    EbpfOp::Unban(ip) => manager.remove_from_blacklist(&ip).await,
+                };
+                if let Err(e) = res {
+                    // Best-effort fast path: nftables already enforces the ban;
+                    // the periodic reconcile repairs the map.
+                    warn!("eBPF map write ({:?}) failed: {}", op, e);
+                }
+            }
+            debug!("eBPF writer task exiting (ban path dropped)");
+        });
+        tx
     }
 
     /// Check if eBPF integration is enabled
@@ -158,11 +232,14 @@ impl EbpfManager {
 
         let now = std::time::Instant::now();
 
-        // Check sync interval
+        // Check sync interval. None = never synced: the startup reconcile runs
+        // unconditionally, so the maps repopulate after a daemon restart.
         {
             let last = self.last_sync.read().await;
-            if now.duration_since(*last).as_secs() < self.config.sync_interval_secs {
-                return Ok(());
+            if let Some(last) = *last {
+                if now.duration_since(last).as_secs() < self.config.sync_interval_secs {
+                    return Ok(());
+                }
             }
         }
 
@@ -171,8 +248,11 @@ impl EbpfManager {
         let current: HashSet<IpAddr> = self.blacklist.read().await.clone();
         let target: HashSet<IpAddr> = banned_ips.iter().cloned().collect();
 
-        // Add new bans
-        for ip in target.difference(&current) {
+        // Write EVERY active ban, not just the ones missing from the local
+        // cache: a map update is an idempotent upsert, and the cache cannot see
+        // a map that was wiped underneath us (loader restart re-pins empty
+        // maps). Re-adding everything makes each reconcile a full repair.
+        for ip in &target {
             if let Err(e) = self.add_to_blacklist(*ip).await {
                 warn!("Failed to add {} to eBPF blacklist: {}", ip, e);
             }
@@ -186,7 +266,7 @@ impl EbpfManager {
         }
 
         // Update sync time
-        *self.last_sync.write().await = now;
+        *self.last_sync.write().await = Some(now);
 
         info!(
             "eBPF blacklist synced: {} entries",
@@ -373,7 +453,12 @@ impl EbpfManager {
             EbpfMethod::Disabled => "disabled".to_string(),
         };
 
-        let last_sync_secs_ago = self.last_sync.read().await.elapsed().as_secs();
+        let last_sync_secs_ago = self
+            .last_sync
+            .read()
+            .await
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
 
         EbpfStats {
             enabled: self.is_enabled(),

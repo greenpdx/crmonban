@@ -27,9 +27,28 @@ print(sum(num(x["value"]) for x in vals))'
 }
 hexle64() { printf '%016x' "$1" | sed 's/../& /g' | awk '{for(i=8;i>0;i--) printf "%s ", $i}'; }
 
+cgid_of() {  # FULL 64-bit cgroup id (kernfs id), what bpf_get_current_cgroup_id
+	# returns. `stat -c %i` is only its lower 32 bits: once the kernfs idr slot
+	# has been reused the upper-half generation is nonzero and an ino-keyed map
+	# entry never matches (this very script's cgroup churn triggers it).
+	python3 - "$1" <<'PY'
+import ctypes, struct, sys
+libc = ctypes.CDLL(None, use_errno=True)
+class H(ctypes.Structure):
+    _fields_ = [("nbytes", ctypes.c_uint32), ("type", ctypes.c_int32),
+                ("h", ctypes.c_uint8 * 8)]
+h = H(8, 0)
+mid = ctypes.c_int()
+if libc.name_to_handle_at(-100, sys.argv[1].encode(), ctypes.byref(h),
+                          ctypes.byref(mid), 0):
+    raise OSError(ctypes.get_errno(), "name_to_handle_at")
+print(struct.unpack("<Q", bytes(h.h))[0])
+PY
+}
+
 cleanup() {
 	systemctl stop crm_test crm_fake 2>/dev/null
-	[ -n "${LOADER:-}" ] && kill -INT "$LOADER" 2>/dev/null; sleep 1
+	[ -n "${LOADER:-}" ] && kill -TERM "$LOADER" 2>/dev/null; sleep 1
 	[ -n "${FAKE:-}" ] && kill "$FAKE" 2>/dev/null
 	ip netns del atk 2>/dev/null; ip link del veth0 2>/dev/null
 	rmdir /sys/fs/cgroup/crm_test 2>/dev/null
@@ -137,12 +156,15 @@ PY
 
 echo "== host flow guard (per cgroup allowlist)"
 mkdir -p /sys/fs/cgroup/crm_test
-CGID=$(stat -c %i /sys/fs/cgroup/crm_test)
+CGID=$(cgid_of /sys/fs/cgroup/crm_test)
 CG=$(hexle64 "$CGID")
-bpftool map update pinned /sys/fs/bpf/crmonban_conn_policy key $CG value 0x01
+# `key hex`: without the keyword bpftool parses each byte as a C number, so
+# a byte like "2b" fails and the policy write silently never happens (the
+# same trap src/ebpf.rs::map_key_hex documents for the blacklist).
+bpftool map update pinned /sys/fs/bpf/crmonban_conn_policy key hex $CG value hex 01
 # allow 10.66.0.2 port 22: key = cgid(8) addr(16) port(2, LE host order) family(2) pad(4)
-bpftool map update pinned /sys/fs/bpf/crmonban_conn_allow key $CG \
-	0x0a 0x42 0x00 0x02 0 0 0 0 0 0 0 0 0 0 0 0  0x16 0x00  0x02 0x00  0 0 0 0 value 0x01
+bpftool map update pinned /sys/fs/bpf/crmonban_conn_allow key hex $CG \
+	0a 42 00 02 0 0 0 0 0 0 0 0 0 0 0 0  16 00  02 00  0 0 0 0 value hex 01
 in_cg() { bash -c "echo \$\$ > /sys/fs/cgroup/crm_test/cgroup.procs; $*"; }
 if in_cg "timeout 2 bash -c '</dev/tcp/10.66.0.2/80'" 2>/dev/null; then :; fi
 grep -q '"connect_denied".*"dport":80\|"dport":80.*connect_denied' /tmp/crm_events.json \
@@ -156,7 +178,13 @@ sleep 1; grep -q '"exec"' /tmp/crm_events.json && ok "exec events reported" || b
 
 
 echo "== cgroup trust (Monban in a slice, no pid passed)"
-systemctl stop crm_test; sleep 1
+# The map-test loader runs as a plain background process, not a unit: stop it
+# by pid. (It used to be left running; the moment the phase below locked bpf()
+# it died mid-poll with a confusing EPERM in the log.) SIGTERM, not SIGINT: a
+# non-interactive shell starts background jobs with SIGINT ignored, so -INT
+# never reaches the handler and the wait below hangs forever.
+kill -TERM "$LOADER" 2>/dev/null; wait "$LOADER" 2>/dev/null; LOADER=
+sleep 1
 rm -f /sys/fs/bpf/crmonban_*
 systemd-run --unit crm_fake --slice crm_lab.slice --collect sleep 1000
 sleep 1
