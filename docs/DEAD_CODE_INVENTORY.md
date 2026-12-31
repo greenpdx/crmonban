@@ -20,7 +20,7 @@ None of this is compiled into the default or lite build.
 | `src/tls_proxy.rs` | 706 | `tls-proxy` | yes | pass |
 | `src/journald_monitor.rs` | 460 | `journald-monitor` | yes | pass |
 | `src/parallel/` | 295 | `parallel-pipeline` | yes | pass |
-| `src/llm/` | 5,900 | `llm` | yes | **2 fail** |
+| `src/llm/` | 5,900 | `llm` | yes | pass |
 | `src/layer234/extra234/` | 4,000 | `extra234` | yes | **1 fails** |
 | `src/layer234/extra34/` | 1,750 | `extra34` | yes | pass |
 | `src/wireless/` | 3,900 | `wireless` | yes | pass |
@@ -36,9 +36,9 @@ and `pem`.
 Checked with.
 
 ```sh
-cargo test  --locked --lib --features all-protocols,tls-proxy,journald-monitor,parallel-pipeline   # 707 pass
-cargo check --locked --lib --features extra234,extra34,llm,wireless,scan,dbus
-cargo test  --locked --lib --features extra234,extra34,llm                                         # 3 fail
+cargo test  --locked --lib --features all-protocols,tls-proxy,journald-monitor,parallel-pipeline,llm
+cargo check --locked --lib --features extra234,extra34,wireless,scan,dbus
+cargo test  --locked --lib --features extra234                                                     # 1 fails
 ```
 
 CI runs the first two on every push so parked code does not rot.
@@ -84,14 +84,15 @@ on the packet path stops inspection.
 
 ### 1.2 Known failures in parked code
 
-Fix these before turning the feature on.
+Fix this before turning the feature on.
 
-- **`llm`. `llm::privacy::tests::test_credential_sanitization` fails.** The
-  sanitizer leaves `sk-abc123xyz789` in the text. This module exists to strip
-  secrets before text goes to a model, so it must not ship as is.
-  `test_email_sanitization` also fails.
 - **`extra234`. `dot1x::tests::test_hub_bypass_detection` fails.** No alert is
   produced.
+
+The `llm` sanitizer used to fail two of its own tests and leak secrets. That
+is fixed (see `llm/privacy.rs` and its tests). It is a set of regular
+expressions, so it reduces what reaches a model and cannot promise that
+nothing does. Keep `local_only` on for sites that must not send data out.
 
 ### 1.3 What each parked module needs
 
@@ -100,7 +101,7 @@ Fix these before turning the feature on.
 | `tls_proxy` | `start_tls_proxy()` | A task in `Daemon::run`. The firewall already installs redirect rules when `tls_proxy.enabled` is set, so today that setting sends TLS to a port with no listener. The daemon now logs a warning in that case |
 | `journald_monitor` | `start_journald_monitoring()` | A task in `Daemon::run` next to the log monitor, and a config section |
 | `parallel` | `parallel_process()` | A caller. The worker pool is single threaded (audit 4.4), and this is one way to change that |
-| `llm` | `llm::analyzer` | Fix 1.2 first. Wire text is attacker controlled, so banners and usernames would be prompt input |
+| `llm` | `llm::analyzer` | A caller. Wire text is attacker controlled, so banners and usernames would be prompt input |
 | `extra234`, `extra34` | trackers re-exported from `layer234` | Nothing instantiates them. `Detector` needs fields and calls for each. The layer 2 ones only see frames in AF_PACKET mode |
 | `wireless` | `wireless::capture` | A monitor mode interface and a task |
 | `network` (`scan`) | `network::cli` | CLI commands |
@@ -167,11 +168,14 @@ worker does not use it. It calls `process_packet` with an empty context.
 | `PluginConfig.timeout_ms`, `max_memory_bytes` | No runtime enforces them |
 | Flow reassembly buffers | Filled when enabled, but read only in `SignatureEngine`'s `StageProcessor::process`, which the worker does not call (it calls `match_packet`). The protocol parsers read one packet payload at a time |
 
-## 5. Does not build
+## 5. Benchmarks
 
-- `benches/pcap_benchmark.rs` imports `crmonban::brute_force`, `scan_detect`,
-  `core::flow` and `core::packet`, which no longer exist. `cargo check
-  --benches` fails.
+- `benches/pcap_benchmark.rs` was rewritten to drive `engine::WorkerPool`,
+  the pipeline the daemon runs. The earlier version used removed modules and
+  did not compile.
+- Neither benchmark ran under `cargo bench` before. Both have their own
+  `main`, and without `harness = false` cargo wrapped them in the test harness
+  and never called it. `Cargo.toml` now declares both.
 
 ## 6. In the default build, but only for testing
 
