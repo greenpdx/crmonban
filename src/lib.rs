@@ -20,6 +20,7 @@ pub mod ipc;
 pub mod malware_detect;
 pub mod models;
 pub mod monitor;
+pub mod panic_guard;
 // Parked: not referenced by the daemon. See docs/DEAD_CODE_INVENTORY.md.
 #[cfg(feature = "journald-monitor")]
 pub mod journald_monitor;

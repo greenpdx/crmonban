@@ -63,6 +63,9 @@ base64 = { version = "0.22", optional = true }
 # Correlation and packet engine dependencies (optional)
 crossbeam-channel = { version = "0.5", optional = true }
 num_cpus = { version = "1.17", optional = true }
+# catch_unwind on the pipeline's async per-packet call (panic containment,
+# audit 4.2). Already in the tree transitively; std feature only.
+futures-util = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 
 # Parallel processing
 rayon = { version = "1.10", optional = true }
@@ -274,7 +277,7 @@ llm-cloud = ["llm"]
 # Alert Correlation (Stage 7)
 correlation = ["dep:parking_lot", "flow-tracking"]
 # Packet Engine (Stage 8)
-packet-engine = ["dep:crossbeam-channel", "dep:num_cpus", "dep:parking_lot", "correlation"]
+packet-engine = ["dep:crossbeam-channel", "dep:num_cpus", "dep:parking_lot", "dep:futures-util", "correlation"]
 # Parallel processing
 parallel = ["dep:rayon", "dep:num_cpus"]
 # Pipeline profiling with histograms (p50/p95/p99 latencies, throughput)
@@ -418,8 +421,17 @@ codegen-units = 1
 opt-level = "s"
 # Strip debug symbols
 strip = true
-# Abort on panic (no unwinding overhead)
-panic = "abort"
+# Unwind on panic (the default). With abort, a panic anywhere took the whole
+# daemon down and the NFQUEUE bypass flag then failed open — one crafted
+# packet could stop all inspection until restart (audit 4.2). Unwinding lets
+# the packet path catch a panic at its boundaries (engine pipeline, capture
+# loop, DPI loop; see panic_guard), drop the offending packet and keep
+# inspecting. The landing-pad size cost is accepted on every tier.
+#
+# Overflow checks stay on in release for the same reason: on attacker-driven
+# input a silent wrap is a correctness hole, and with unwind + the catch
+# boundaries an overflow panic now costs one dropped packet, not the process.
+overflow-checks = true
 
 [profile.release-small]
 inherits = "release"

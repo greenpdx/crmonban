@@ -22,6 +22,12 @@ async fn main() -> Result<()> {
         .with(filter)
         .init();
 
+    // Count and log every panic (any thread, any tokio task). The release
+    // profile unwinds and the packet path contains panics at its boundaries,
+    // so this is the one place that makes them all visible. See
+    // panic_guard and audit 4.2.
+    crmonban::panic_guard::install();
+
     // Run the command
     if let Err(e) = run_command(cli).await {
         eprintln!("Error: {:#}", e);
