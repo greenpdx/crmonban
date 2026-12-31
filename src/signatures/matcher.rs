@@ -23,6 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
@@ -520,6 +521,34 @@ pub struct SignatureEngine {
     stats: RuleStats,
     /// Variable substitution map
     variables: HashMap<String, String>,
+    /// Rules the Aho-Corasick prefilter cannot cover (no content, only short
+    /// patterns, or sticky-buffer contents for the packet's protocol context),
+    /// cached per (protocol, context kind). Membership depends only on the
+    /// rule set and those two keys, but it used to be recomputed by scanning
+    /// EVERY rule's options on EVERY packet — with the ET set loaded that scan
+    /// alone dwarfed the whole rest of the pipeline. Cleared on add_rule.
+    non_prefilter_cache: RwLock<HashMap<(Protocol, CtxKind), Arc<Vec<u32>>>>,
+}
+
+/// The protocol-context kinds `get_non_prefilter_rules` distinguishes. Only
+/// the kind matters for rule membership, never the context's contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CtxKind {
+    Http,
+    Dns,
+    Tls,
+    Other,
+}
+
+impl CtxKind {
+    fn of(ctx: &ProtocolContext) -> Self {
+        match ctx {
+            ProtocolContext::Http(_) => CtxKind::Http,
+            ProtocolContext::Dns(_) => CtxKind::Dns,
+            ProtocolContext::Tls(_) => CtxKind::Tls,
+            _ => CtxKind::Other,
+        }
+    }
 }
 
 impl SignatureEngine {
@@ -537,6 +566,7 @@ impl SignatureEngine {
             threshold_state: RwLock::new(ThresholdState::new()),
             flowbits_state: RwLock::new(FlowbitsState::new()),
             stats: RuleStats::default(),
+            non_prefilter_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -664,6 +694,9 @@ impl SignatureEngine {
             .entry(protocol)
             .or_default()
             .push(id);
+        // The rule set changed; the per-(protocol, context) membership sets
+        // are recomputed on their next use.
+        self.non_prefilter_cache.write().clear();
     }
 
     /// Rebuild the pre-filter after loading rules
@@ -805,7 +838,7 @@ impl SignatureEngine {
         } else {
             self.get_protocol_rules(protocol)
         };
-        candidates.extend(self.get_non_prefilter_rules(protocol, proto_ctx));
+        candidates.extend(self.get_non_prefilter_rules(protocol, proto_ctx).iter().copied());
 
         self.verify_candidates(&candidates, packet, proto_ctx, flow_state, payload)
     }
@@ -921,8 +954,25 @@ impl SignatureEngine {
 
     /// Get rules that couldn't be added to prefilter but should be checked
     /// based on protocol context or rule characteristics
-    fn get_non_prefilter_rules(&self, protocol: Protocol, proto_ctx: &ProtocolContext) -> HashSet<u32> {
-        let mut rules = HashSet::new();
+    /// The prefilter-exempt candidate set for this packet's protocol and
+    /// context kind, from the cache; computed at most once per key per rule
+    /// load. See `non_prefilter_cache`.
+    fn get_non_prefilter_rules(&self, protocol: Protocol, proto_ctx: &ProtocolContext) -> Arc<Vec<u32>> {
+        let key = (protocol, CtxKind::of(proto_ctx));
+        if let Some(cached) = self.non_prefilter_cache.read().get(&key) {
+            return Arc::clone(cached);
+        }
+        let computed = Arc::new(self.compute_non_prefilter_rules(key.0, key.1));
+        Arc::clone(
+            self.non_prefilter_cache
+                .write()
+                .entry(key)
+                .or_insert(computed),
+        )
+    }
+
+    fn compute_non_prefilter_rules(&self, protocol: Protocol, kind: CtxKind) -> Vec<u32> {
+        let mut rules = Vec::new();
         let min_length = self.config.prefilter_min_length;
 
         for rule in self.rules.values() {
@@ -971,8 +1021,8 @@ impl SignatureEngine {
             // 1. Uses sticky buffers AND matching context is available
             // 2. Has only short patterns (couldn't be in prefilter)
             // 3. Has no content patterns (protocol-only rule)
-            let context_matches = match proto_ctx {
-                ProtocolContext::Http(_) => uses_sticky_buffer && rule.options.iter().any(|opt| {
+            let context_matches = match kind {
+                CtxKind::Http => uses_sticky_buffer && rule.options.iter().any(|opt| {
                     matches!(opt,
                         RuleOption::HttpUri |
                         RuleOption::HttpMethod |
@@ -981,17 +1031,17 @@ impl SignatureEngine {
                         RuleOption::HttpUserAgent
                     )
                 }),
-                ProtocolContext::Dns(_) => uses_sticky_buffer && rule.options.iter().any(|opt| {
+                CtxKind::Dns => uses_sticky_buffer && rule.options.iter().any(|opt| {
                     matches!(opt, RuleOption::DnsQuery)
                 }),
-                ProtocolContext::Tls(_) => uses_sticky_buffer && rule.options.iter().any(|opt| {
+                CtxKind::Tls => uses_sticky_buffer && rule.options.iter().any(|opt| {
                     matches!(opt, RuleOption::TlsSni)
                 }),
-                _ => false,
+                CtxKind::Other => false,
             };
 
             if context_matches || has_only_short_patterns {
-                rules.insert(rule.id);
+                rules.push(rule.id);
             }
         }
 
@@ -1932,6 +1982,66 @@ mod tests {
         });
 
         Packet::from_layers(1, layer3, layer4, "lo".to_string())
+    }
+
+    /// Micro-profile of `match_packet` against a real ruleset. Ignored in CI
+    /// (needs a rules directory); run by hand to measure matcher changes:
+    ///
+    /// ```sh
+    /// CRMONBAN_RULES_DIR=/path/to/et/rules \
+    ///   cargo test --release --lib profile_match_packet_with_ruleset -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore]
+    fn profile_match_packet_with_ruleset() {
+        let dir = match std::env::var("CRMONBAN_RULES_DIR") {
+            Ok(d) => d,
+            Err(_) => {
+                eprintln!("set CRMONBAN_RULES_DIR to a Suricata rules directory");
+                return;
+            }
+        };
+        let engine = SignatureEngine::load_from_dir(std::path::Path::new(&dir))
+            .expect("rules load");
+        println!("rules loaded: {}", engine.rules.len());
+
+        let http = make_tcp_packet(
+            "198.18.66.10",
+            "198.18.77.10",
+            40000,
+            80,
+            b"GET /index.html?q=search+term HTTP/1.1\r\nHost: lab\r\nUser-Agent: curl/8.0\r\n\r\n",
+        );
+        let syn = make_tcp_packet("198.18.66.10", "198.18.77.10", 40001, 23, b"");
+        let flow = FlowState { established: true, to_server: true };
+        let http_ctx = ProtocolContext::Http(HttpContext {
+            uri: Some(b"/index.html?q=search+term".to_vec()),
+            method: Some(b"GET".to_vec()),
+            headers: Some(b"Host: lab\r\nUser-Agent: curl/8.0".to_vec()),
+            host: Some(b"lab".to_vec()),
+            user_agent: Some(b"curl/8.0".to_vec()),
+        });
+
+        let non_pf = engine.get_non_prefilter_rules(Protocol::Tcp, &http_ctx);
+        println!("non-prefilter candidates (tcp+http ctx): {}", non_pf.len());
+
+        for (name, pkt, ctx) in [
+            ("http+ctx", &http, &http_ctx),
+            ("bare syn", &syn, &ProtocolContext::None),
+        ] {
+            // Warm the caches, then measure.
+            for _ in 0..50 {
+                let _ = engine.match_packet(pkt, ctx, &flow);
+            }
+            let n = 2000u32;
+            let start = Instant::now();
+            let mut matches = 0usize;
+            for _ in 0..n {
+                matches += engine.match_packet(pkt, ctx, &flow).len();
+            }
+            let per = start.elapsed().as_nanos() as f64 / f64::from(n) / 1000.0;
+            println!("{name}: {per:.1} us/packet ({matches} matches over {n} calls)");
+        }
     }
 
     /// Create a UDP packet with payload
